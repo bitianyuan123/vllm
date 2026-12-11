@@ -377,7 +377,10 @@ class PrefixWorker:
                     continue
             elif not self._matches_local(page, existing):
                 continue
-            binding = PrefixBinding(self.transfer.store.retain(page.key))
+            try:
+                binding = PrefixBinding(self.transfer.store.retain(page.key))
+            except KeyError:
+                continue
             try:
                 self._bind_sources(page, binding)
                 self.verified_pages[req_id] = page.position + 1

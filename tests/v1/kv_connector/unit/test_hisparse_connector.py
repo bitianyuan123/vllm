@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
+import json
+import os
+from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
 import pytest
 import torch
@@ -735,3 +740,213 @@ def test_external_source_release_distinguishes_physical_pools():
     assert local.ref_cnt == 1
     host.free_blocks([local])
     assert host.released_sources == {local.block_id}
+
+
+def test_datasystem_multipage_scheduler_to_first_sparse_read(record_property):
+    from tests.v1.core.test_prefix_caching import (
+        HISPARSE_BLOCK_SIZE,
+        make_hisparse_kv_cache_manager,
+        make_request,
+        sha256,
+    )
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.hisparse.external_prefix import (
+        PrefixLayout,
+        PrefixScheduler,
+        PrefixWorker,
+    )
+    from vllm.v1.hisparse.external_source import SourceLayer
+    from vllm.v1.outputs import KVConnectorOutput
+
+    config_path = os.getenv("HISPARSE_DS_CONFIG")
+    owner = os.getenv("HISPARSE_EXPECTED_OWNER_ID")
+    consumer = os.getenv("HISPARSE_EXPECTED_CONSUMER_ID")
+    if owner or consumer:
+        assert config_path, "placement verification requires HISPARSE_DS_CONFIG"
+    device = torch.device(os.getenv("HISPARSE_TEST_DEVICE", "cpu"))
+    if config_path or device.type == "cuda":
+        from hisparse_onload import PageTransfer, open_store
+    else:
+        PageTransfer = pytest.importorskip("hisparse_onload").PageTransfer
+    test_id = uuid4().hex
+    if config_path:
+        settings = json.loads(Path(config_path).read_text())
+        store = open_store(settings)
+    else:
+        from hisparse_onload.testing import fixture_store
+
+        store = fixture_store(64 << 10, namespace=test_id)
+    rows = HISPARSE_BLOCK_SIZE
+    width = 16
+    num_blocks = 32
+    layout = PrefixLayout((0, rows, ("source",)), (1, rows, ("indexer",)), "model")
+    init_none_hash(sha256)
+    tokens = list(range(5 * rows + 1))
+    request = make_request("consumer", tokens, rows, sha256, cache_salt=test_id)
+    keys = layout.keys(tokens, request.cache_salt)
+    kv = (
+        (torch.arange(rows * width)[None, :] + torch.arange(5)[:, None] * 37)
+        .to(torch.uint8)
+        .view(5, rows, width)
+    )
+    indices = (torch.arange(5 * rows) % 251).to(torch.uint8).view(5, rows)
+    indices[1, 3] = 254
+    indices[0, 1] = 253
+    transfer = PageTransfer(store, profile=True)
+    source = SourceLayer(transfer, rows, width, num_blocks)
+    index_cache = torch.full((num_blocks, rows), 255, dtype=torch.uint8, device=device)
+    worker = PrefixWorker(
+        layout, transfer, {"source": source}, {"indexer": index_cache}, num_blocks
+    )
+
+    with ExitStack() as cleanup:
+        op_ids = []
+        cleanup.callback(store.purge_offline, op_ids)
+        cleanup.callback(source.close)
+        refs = []
+        for page, key in enumerate(keys):
+            payloads = {"source/source/0": kv[page]}
+            if page != 3:
+                payloads["index/indexer/0"] = indices[page]
+            shards = {}
+            for role, tensor in payloads.items():
+                op_ids.append(f"{test_id}/{page}/{role}")
+                shards[role] = store.put(op_ids[-1], tensor.numpy().tobytes())
+            refs.extend(shards.values())
+            op_ids.append(f"{test_id}/{page}/manifest")
+            store.publish_manifest(key, shards, op_id=op_ids[-1])
+
+        if config_path:
+            assert owner and consumer and owner != consumer, (
+                "set HISPARSE_EXPECTED_OWNER_ID and HISPARSE_EXPECTED_CONSUMER_ID "
+                "to the distinct workers' directory IDs"
+            )
+            for ref, (size, locations) in zip(refs, store.locations(refs), strict=True):
+                assert size == ref.size and owner in locations
+                assert consumer not in locations
+
+        manager = make_hisparse_kv_cache_manager(
+            num_blocks, num_blocks, enable_caching=True
+        )
+        connector = object.__new__(HiSparseConnector)
+        connector._vllm_config = SimpleNamespace(num_reprefillable_tokens=0)
+        connector.connector_scheduler = HiSparseConnectorScheduler(
+            async_speculative=False
+        )
+        connector.connector_scheduler.external = PrefixScheduler(store, layout)
+        connector.bind_kv_cache_manager(manager)
+        matched, async_load = connector.get_num_new_matched_tokens(request, 0)
+        assert (matched, async_load) == (3 * rows, True)
+        assert (
+            manager.allocate_slots(
+                request,
+                num_new_tokens=0,
+                num_external_computed_tokens=matched,
+                delay_cache_blocks=True,
+            )
+            is not None
+        )
+        allocated = manager.get_blocks(request.request_id)
+        connector.update_state_after_alloc(request, allocated, matched)
+        metadata = connector.build_connector_meta(SchedulerOutput.make_empty())
+        imports = metadata.prefix_loads[request.request_id]
+        assert [page.key for page in imports] == list(keys[:3])
+        sources, indexers, *_ = allocated.get_block_ids()
+        assert [page.source_blocks for page in imports] == [(b,) for b in sources]
+        assert [page.index_blocks for page in imports] == [(b,) for b in indexers]
+        worker.load(metadata.prefix_loads)
+        finished, failed = worker.drain()
+        assert (finished, failed) == ({request.request_id}, set())
+        expected_index = torch.full_like(index_cache, 255)
+        expected_index[indexers] = indices[:3].to(device)
+        torch.testing.assert_close(index_cache, expected_index)
+        assert set(source.pages) == set(sources)
+        assert transfer.stats()["read_pages"] == 3
+
+        coordinator = get_hisparse_coordinator(manager)
+        pool = coordinator.gpu_pool
+        busy = pool.get_new_blocks(
+            pool.get_num_free_blocks() - coordinator.read_from_host_watermark
+        )
+        cleanup.callback(pool.free_blocks, busy)
+        connector.update_connector_output(
+            KVConnectorOutput(finished_recving=finished, failed_recving=failed)
+        )
+        restores = coordinator.build_transfer_command().page_transfers
+        assert [t.host_block_id for t in restores if t.is_restore] == [sources[-1]]
+        assert not coordinator.all_context_pages_on_device(
+            [(request.request_id, matched - 1, 1)]
+        )
+        scores = index_cache[indexers].flatten().int()
+        logical = scores.topk(2).indices.to(torch.int32).view(1, 2)
+        first_rows = _read_first_sparse_rows(source, sources, logical)
+        torch.testing.assert_close(first_rows.cpu(), torch.stack((kv[1, 3], kv[0, 1])))
+        assert transfer.stats()["read_pages"] == 5
+        assert transfer.stats()["read_selected_bytes"] == 3 * rows + 2 * width
+        if os.getenv("HISPARSE_TEST_REQUIRE_MAPPED") == "1":
+            assert transfer.stats().get("read_mapped_pages") == 5
+        assert store.window_used == 0
+        record_property("backend", "datasystem" if config_path else "fixture")
+        record_property("device", str(device))
+        record_property("read_counters", json.dumps(transfer.stats(), sort_keys=True))
+
+
+def _read_first_sparse_rows(source, blocks, logical):
+    rows = source.page_rows
+    width = source.page_bytes // rows
+    device = logical.device
+
+    def ids(values):
+        return torch.tensor(values, dtype=torch.int32, device=device)
+
+    if device.type == "cuda":
+        import vllm._C  # noqa: F401
+
+        from vllm.v1.hisparse.runtime import HiSparseRuntime, ResolvedHiSparseConfig
+
+        runtime = HiSparseRuntime(
+            ResolvedHiSparseConfig(top_k=2, device_buffer_size=rows, max_union_rows=2),
+            max_num_reqs=1,
+            row_width=width,
+            kv_dtype=torch.uint8,
+            device=device,
+            max_swap_rows=1,
+        )
+        data = torch.zeros(2 * rows * width, dtype=torch.int8, device=device)
+        runtime.bind_hot_cache(
+            data,
+            byte_offset=0,
+            block_stride=rows * width,
+            num_blocks=2,
+            block_size=rows,
+            block_table=ids([[1]]),
+        )
+        runtime.external_source = source
+        runtime.bind_host_cache(
+            torch.empty(
+                (source.num_pages, rows, width), dtype=torch.uint8, device="meta"
+            )
+        )
+        runtime.request_state_indices = ids([0])
+        handle = HiSparseCacheHandle(runtime)
+        handle.all_context_pages_on_device = False
+        runtime.begin_forward()
+        slots, counts = handle.resolve_residency(
+            ids([0]),
+            ids([blocks]),
+            logical,
+            block_size=rows,
+            num_valid_rows=ids([1]),
+            return_valid_counts=True,
+        )
+        torch.testing.assert_close(counts, ids([2]))
+        return data.view(torch.uint8).view(-1, width)[slots[0].long()]
+    hot = torch.zeros((1, rows, width), dtype=torch.uint8, device=device)
+    source.gather_compact(
+        hot,
+        ids(blocks)[logical // rows] * rows + logical % rows,
+        ids([[2, 0]]),
+        ids([2]),
+    )
+    return hot[0, [2, 0]]

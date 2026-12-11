@@ -409,6 +409,57 @@ class TestExternalSource(unittest.TestCase):
         self.assertEqual(worker.drain(), ({"req"}, {"req"}))
         self.assertFalse(layer.pages)
 
+    def test_partial_retain_preserves_writer_and_isolates_failed_receive(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.testing import NativeKVFixture, fixture_store
+
+        client = NativeKVFixture()
+        transfer = PageTransfer(fixture_store(4096, client=client))
+        layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("index",)), "test")
+        key = layout.keys(range(4), "test")[0]
+        rows = torch.arange(256).to(torch.uint8).view(4, 4, 16)
+        index = rows[:, 0].clone()
+        source = self.layer(transfer)
+        source.mirror(rows, [(4, 4, 4)])
+        writer = PrefixWorker(layout, transfer, {"kv": source}, {"index": index}, 4)
+        writer.pending = (PrefixPage(key, (1,), (1,), "producer", 0),)
+        increase = client.increase_refs
+
+        def partial(keys):
+            self.assertEqual(len(keys), 2)
+            increase(keys[1:])
+            return keys[:1]
+
+        with patch.object(client, "increase_refs", side_effect=partial):
+            writer.flush()
+        self.assertIsNotNone(source.pages[1].owner)
+        self.assertIsNone(writer.verified_pages["producer"])
+        self.assertFalse(any(client.refcounts.values()))
+
+        target = self.layer(transfer)
+        imported = torch.zeros_like(index)
+        reader = PrefixWorker(layout, transfer, {"kv": target}, {"index": imported}, 4)
+        attempts = iter((partial, increase))
+        with patch.object(
+            client, "increase_refs", side_effect=lambda keys: next(attempts)(keys)
+        ):
+            reader.load(
+                {
+                    "failed": (PrefixPage(key, (2,), (2,), "failed", 0),),
+                    "healthy": (PrefixPage(key, (3,), (3,), "healthy", 0),),
+                }
+            )
+        self.assertEqual(reader.drain(), ({"failed", "healthy"}, {"failed"}))
+        self.assertEqual(set(target.pages), {3})
+        self.assertEqual(imported[2].count_nonzero().item(), 0)
+        torch.testing.assert_close(imported[3], index[1])
+        actual = torch.zeros_like(rows)
+        target.gather(actual, [(12, 0)])
+        source.gather(actual, [(4, 1)])
+        torch.testing.assert_close(actual[0, :2], rows[1, :1].expand(2, -1))
+        target.release(3)
+        self.assertFalse(any(client.refcounts.values()))
+
 
 if __name__ == "__main__":
     unittest.main()
