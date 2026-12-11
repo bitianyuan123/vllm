@@ -22,7 +22,7 @@ from typing import Callable, Dict, Optional, Sequence
 import numpy as np
 
 from yr.datasystem.hisparse_onload.contract import (
-    Access, GatherPlan, RowLayout, Segment, Status, Terminal,
+    Access, GatherPlan, Locality, RowLayout, Segment, Status, Terminal,
 )
 from yr.datasystem.hisparse_onload.page_directory import PageDirectory
 
@@ -47,10 +47,12 @@ def strided_layout(page_tokens: int, row_bytes: int, block_stride: int) -> RowLa
 
 class PooledPageStore:
     def __init__(self, backend, byte_budget: int = 64 << 20,
-                 fetch: Optional[Callable[[Sequence], None]] = None):
+                 fetch: Optional[Callable[[Sequence], None]] = None, source=None):
         self.backend = backend
         self.byte_budget = byte_budget
-        self.fetch = fetch
+        self.fetch = fetch if fetch is not None else source
+        # A source is a fetch hook that also holds the pages finished by any host.
+        self.source = source
         self.directories: Dict[int, PageDirectory] = {}
         self._epochs = itertools.count(1)
 
@@ -88,8 +90,7 @@ class PooledPageStore:
         missing = np.setdiff1d(np.unique(pages), directory.readable(self.backend, pages))
         if missing.size == 0:
             return Status.OK
-        references = [directory.reference(int(page)) for page in missing]
-        results = self.backend.prefetch(references, self.byte_budget)
+        results = self._issue([directory.reference(int(page)) for page in missing])
         failed = [status for _, status in results if status not in (Status.OK, Status.PENDING, Status.NO_CAPACITY)]
         if failed:
             return failed[0]
@@ -103,6 +104,15 @@ class PooledPageStore:
             if status != Status.OK:
                 return status
         return Status.OK
+
+    def _issue(self, references) -> list:
+        """One prefetch for the wave; pages the store has never held are registered by the fetch hook first."""
+        hints = self.backend.resolve([reference.key for reference in references])
+        unknown = [reference for reference, hint in zip(references, hints)
+                   if hint.locality == Locality.MISSING or hint.content_version != reference.content_version]
+        if unknown and self.fetch is not None:
+            self.fetch(unknown)
+        return self.backend.prefetch(references, self.byte_budget)
 
     def _gather(self, reference, entries: np.ndarray, layout: RowLayout, destination, dst_layout: RowLayout,
                 dst_rows: int) -> Status:

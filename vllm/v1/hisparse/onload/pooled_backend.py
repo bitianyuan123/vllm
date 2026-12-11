@@ -20,6 +20,9 @@ Performance rules:
 
 Optional environment: ``VLLM_HISPARSE_ONLOAD_BUDGET_MIB`` bounds the bytes fetched per step (default 64);
 ``VLLM_HISPARSE_ONLOAD_FETCH`` names a callable by qualified name that completes pending transfers;
+``VLLM_HISPARSE_ONLOAD_WORKER`` is ``host:port`` of a DataSystem worker that holds the finished pages of
+every host: a finished page then goes to the worker before it counts as shared, and a page that left the
+window is read back from the worker, so the process keeps no page beyond the window;
 ``VLLM_HISPARSE_ONLOAD_PAGE_SHARDS`` is the number of layer shards of a complete page, which is when a page is
 published for other requests (default 0: shards stay private to the request that wrote them).
 """
@@ -111,9 +114,14 @@ class _PooledCacheOps:
             raise RuntimeError(f"HiSparse pooled gather stopped with status {status.name}.")
 
 
-def _fetch_hook() -> Optional[Callable]:
-    qualname = os.environ.get("VLLM_HISPARSE_ONLOAD_FETCH")
-    return None if qualname is None else resolve_obj_by_qualname(qualname)
+def _page_source(backend, fetch_name: Optional[str], worker: Optional[str]) -> Optional[Callable]:
+    """The fetch hook: a callable named by qualified name, or the DataSystem worker that holds finished pages."""
+    if worker is None:
+        return None if fetch_name is None else resolve_obj_by_qualname(fetch_name)
+    from yr.datasystem.hisparse_onload.datasystem_source import DataSystemSource
+
+    host, port = worker.rsplit(":", 1)
+    return DataSystemSource.connect(backend, host, int(port))
 
 
 class PooledHiSparseBackend(CUDAHiSparseBackend):
@@ -122,10 +130,12 @@ class PooledHiSparseBackend(CUDAHiSparseBackend):
     supports_shared_host_pool = False
 
     def __init__(self) -> None:
+        worker = os.environ.get("VLLM_HISPARSE_ONLOAD_WORKER")
+        backend = NativeBackend(external_backing=worker is not None)
         self.store = pooled_store.PooledPageStore(
-            NativeBackend(),
+            backend,
             byte_budget=int(os.environ.get("VLLM_HISPARSE_ONLOAD_BUDGET_MIB", DEFAULT_BUDGET_MIB)) << 20,
-            fetch=_fetch_hook())
+            fetch=_page_source(backend, os.environ.get("VLLM_HISPARSE_ONLOAD_FETCH"), worker))
         self._pool: tuple[int, int] | None = None
         self._ingestors: dict[int, PageIngestor] = {}
         self._page_shards = int(os.environ.get("VLLM_HISPARSE_ONLOAD_PAGE_SHARDS", "0"))
@@ -194,7 +204,7 @@ class PooledHiSparseBackend(CUDAHiSparseBackend):
         if ingestor is None:
             directory = self.store.directories.setdefault(write.cache_id, PageDirectory())
             ingestor = PageIngestor(self.store.backend, directory, write.page_tokens, row_bytes,
-                                    STAGED_PAGES_PER_LAYER, self._page_shards)
+                                    STAGED_PAGES_PER_LAYER, self._page_shards, source=self.store.source)
             self._ingestors[write.cache_id] = ingestor
         return ingestor
 

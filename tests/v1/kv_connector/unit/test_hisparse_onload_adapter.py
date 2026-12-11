@@ -65,6 +65,29 @@ def put_page(backend, key: str, data: bytes, shared: bool = True):
     return payload
 
 
+class FakeWorker:
+    """The calls the DataSystem source makes to a worker, with the pages held in memory."""
+
+    def __init__(self, pages):
+        self.pages = dict(pages)
+        self.reads = 0
+
+    def exist(self, keys):
+        return [key in self.pages for key in keys]
+
+    def get_read_only_buffers(self, keys, timeout_ms=0):
+        self.reads += 1
+        return [None if key not in self.pages else _Buffer(self.pages[key]) for key in keys]
+
+
+class _Buffer:
+    def __init__(self, data):
+        self.data = data
+
+    def immutable_data(self):
+        return memoryview(self.data)
+
+
 class ResidencyTests(unittest.TestCase):
     def state(self, requests: int = 1):
         return residency.ResidencyState.create(requests, HOT_SLOTS, 64)
@@ -269,6 +292,18 @@ class PooledStoreTests(unittest.TestCase):
         self.assertEqual(pairs.tolist(), [[4, 0]])
         self.assertEqual(self.deliver(pairs), Status.NOT_FOUND)
         self.assertEqual(self.hot.min(), 0xEE)
+
+    def test_page_held_only_by_the_worker_is_registered_and_delivered(self):
+        from yr.datasystem.hisparse_onload.datasystem_source import DataSystemSource
+
+        key = keys.page_key("model-a", keys.SHARED, "worker")
+        worker = FakeWorker({key: bytes([0x40, 0x41, 0x42, 0x43])})
+        self.store.fetch = DataSystemSource(self.backend, worker)
+        self.store.bind_page(self.CACHE, 3, key, 1)
+        pairs = pooled_store.masked_pairs(np.array([6, 7]), np.array([1, 2]), np.array([1, 1]))
+        self.assertEqual(self.deliver(pairs), Status.OK)
+        np.testing.assert_array_equal(self.hot[ROW_BYTES:3 * ROW_BYTES], [0x40, 0x41, 0x42, 0x43])
+        self.assertEqual((worker.reads, self.backend.locality(key)), (1, Locality.LOCAL))
 
     def test_rows_written_through_the_ingestor_are_gathered_by_their_layer(self):
         """The write path and the read path meet in one directory: what a step appends, the next step gathers."""
