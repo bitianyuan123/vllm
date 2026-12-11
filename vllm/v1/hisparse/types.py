@@ -16,6 +16,8 @@ class SparseKVPageTransfer:
     host_block_id: int
     resident_block_ids: tuple[int, ...]
     restore: bool = False
+    # The scheduler's chain hash of the host page; None until the page has one.
+    host_block_hash: bytes | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +27,24 @@ class SparseKVRowMirror:
     source_starts: tuple[int, ...]
     destination_start: int
     num_rows: int
+    host_block_hash: bytes | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SparseKVHostWrite:
+    """The page a block copy writes into or reads from.
+
+    One entry per copy of a batch, in the batch's order. A storage tier that owns the host pool uses it to
+    name the page and to find the rows; the default backend ignores it.
+    """
+
+    cache_id: int
+    logical_page: int
+    page_hash: bytes | None
+    shard: int
+    row_offset: int
+    num_rows: int
+    page_tokens: int
 
 
 @dataclass(frozen=True, slots=True)

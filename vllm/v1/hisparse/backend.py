@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.config import get_current_vllm_config_or_none
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
@@ -32,6 +33,9 @@ class HiSparseBackend:
 
     def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
         raise NotImplementedError
+
+    def allocate_host_pool(self, size: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Return (backing, registered) to replace the pinned host pool, or None for the default."""
 
     def validate_kv_cache_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Validate device cache formats before allocating or pinning storage."""
@@ -73,9 +77,13 @@ class HiSparseBackend:
         raise NotImplementedError
 
     def swap_blocks_batch(
-        self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor
+        self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor, host_writes=None
     ) -> None:
-        """Enqueue device-to-host copies on the current stream."""
+        """Enqueue device-to-host copies on the current stream.
+
+        `host_writes` names the page of every copy that touches the host pool, one entry per copy in
+        batch order. A backend that keeps the host pool elsewhere uses it; the default ignores it.
+        """
         raise NotImplementedError
 
 
@@ -121,7 +129,7 @@ class CUDAHiSparseBackend(HiSparseBackend):
         return torch.cuda.is_current_stream_capturing()
 
     def swap_blocks_batch(
-        self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor
+        self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor, host_writes=None
     ) -> None:
         from vllm import _custom_ops as ops
 
@@ -140,7 +148,17 @@ class ROCmHiSparseBackend(CUDAHiSparseBackend):  # unref: ignore[unused-class]
     supports_shared_host_pool = False
 
 
+ONLOAD_BACKENDS = {
+    "datasystem": "vllm.v1.hisparse.onload.pooled_backend.PooledHiSparseBackend",
+}
+
+
 def get_hisparse_backend() -> HiSparseBackend:
+    config = get_current_vllm_config_or_none()
+    hisparse = None if config is None else config.attention_config.hisparse_config
+    pooled = None if hisparse is None else hisparse.onload_backend
+    if pooled is not None:
+        return _get_hisparse_backend(ONLOAD_BACKENDS[pooled])
     backend_cls = current_platform.get_hisparse_backend_cls()
     if backend_cls is None:
         raise RuntimeError("The current platform does not support HiSparse.")

@@ -36,7 +36,7 @@ from vllm.v1.hisparse.runtime import (
     release_pinned_state,
     update_hisparse_residency,
 )
-from vllm.v1.hisparse.types import SparseKVPageTransfer, SparseKVRowMirror
+from vllm.v1.hisparse.types import SparseKVHostWrite, SparseKVPageTransfer, SparseKVRowMirror
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
@@ -614,6 +614,7 @@ class HiSparseConnectorWorker:
         descriptor_count: int,
         transfer_ids: tuple[int, ...] = (),
         ready_event: torch.Event | None = None,
+        host_writes: Sequence[SparseKVHostWrite] | None = None,
     ) -> None:
         stream = self.dma_stream
         assert stream is not None
@@ -627,6 +628,7 @@ class HiSparseConnectorWorker:
                 descriptors.src[:descriptor_count],
                 descriptors.dst[:descriptor_count],
                 descriptors.sizes[:descriptor_count],
+                host_writes=host_writes,
             )
             self.host_write_event.record(stream)
             completion_event.record(stream)
@@ -671,6 +673,7 @@ class HiSparseConnectorWorker:
         num_layers = len(layer_indices)
         descriptor_count = len(mirrors) * num_layers
         descriptors = self._acquire_dma_descriptors(descriptor_count)
+        host_writes: list[SparseKVHostWrite | None] = [None] * descriptor_count
         destination_starts = self._row_mirror_destination_starts
         row_counts = self._row_mirror_counts
         for descriptor_offset, layer_index in enumerate(layer_indices):
@@ -706,9 +709,19 @@ class HiSparseConnectorWorker:
                 destination.data_ptr() + destination_starts * row_bytes
             )
             descriptors.sizes_np[descriptor_slice] = row_counts * row_bytes
+            for mirror_index, mirror in enumerate(mirrors):
+                host_writes[mirror_index * num_layers + descriptor_offset] = SparseKVHostWrite(
+                    cache_id=destination.data_ptr(),
+                    logical_page=int(destination_starts[mirror_index]) // self.kernel_block_size,
+                    page_hash=mirror.host_block_hash,
+                    shard=layer_index,
+                    row_offset=int(destination_starts[mirror_index]) % self.kernel_block_size,
+                    num_rows=int(row_counts[mirror_index]),
+                    page_tokens=self.kernel_block_size,
+                )
 
         self._submit_dma_descriptors(
-            descriptors, descriptor_count, ready_event=ready_event
+            descriptors, descriptor_count, ready_event=ready_event, host_writes=host_writes
         )
 
     def _enqueue_layer_mirror(self, layer_index: int) -> None:
@@ -774,6 +787,7 @@ class HiSparseConnectorWorker:
         num_layers = len(self.cache_handles)
         descriptor_count = len(transfers) * num_layers
         descriptors = self._acquire_dma_descriptors(descriptor_count)
+        host_writes: list[SparseKVHostWrite | None] = [None] * descriptor_count
         host_rows = np.fromiter(
             (transfer.host_block_id * self.kernel_block_size for transfer in transfers),
             dtype=np.int64,
@@ -806,11 +820,22 @@ class HiSparseConnectorWorker:
                 + resident_blocks * destination.stride(0) * destination.element_size()
             )
             descriptors.sizes_np[descriptor_slice] = self.kernel_block_size * row_bytes
+            for transfer_index, transfer in enumerate(transfers):
+                host_writes[transfer_index * num_layers + layer_index] = SparseKVHostWrite(
+                    cache_id=source.data_ptr(),
+                    logical_page=transfer.host_block_id,
+                    page_hash=transfer.host_block_hash,
+                    shard=layer_index,
+                    row_offset=0,
+                    num_rows=self.kernel_block_size,
+                    page_tokens=self.kernel_block_size,
+                )
         stream = torch.accelerator.current_stream()
         self.backend.swap_blocks_batch(
             descriptors.src[:descriptor_count],
             descriptors.dst[:descriptor_count],
             descriptors.sizes[:descriptor_count],
+            host_writes=host_writes,
         )
         completion_event = torch.Event()
         completion_event.record(stream)
@@ -829,6 +854,7 @@ class HiSparseConnectorWorker:
         num_layers = len(self.cache_handles)
         descriptor_count = len(transfers) * num_layers
         descriptors = self._acquire_dma_descriptors(descriptor_count)
+        host_writes: list[SparseKVHostWrite | None] = [None] * descriptor_count
         destination_rows = np.fromiter(
             (transfer.host_block_id * self.kernel_block_size for transfer in transfers),
             dtype=np.int64,
@@ -864,10 +890,21 @@ class HiSparseConnectorWorker:
                 destination.data_ptr() + destination_rows * row_bytes
             )
             descriptors.sizes_np[descriptor_slice] = self.kernel_block_size * row_bytes
+            for transfer_index, transfer in enumerate(transfers):
+                host_writes[transfer_index * num_layers + layer_index] = SparseKVHostWrite(
+                    cache_id=destination.data_ptr(),
+                    logical_page=transfer.host_block_id,
+                    page_hash=transfer.host_block_hash,
+                    shard=layer_index,
+                    row_offset=0,
+                    num_rows=self.kernel_block_size,
+                    page_tokens=self.kernel_block_size,
+                )
         self._submit_dma_descriptors(
             descriptors,
             descriptor_count,
             transfer_ids=tuple(transfer.transfer_id for transfer in transfers),
+            host_writes=host_writes,
         )
 
     def _enqueue_host_mirror(

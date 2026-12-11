@@ -245,6 +245,10 @@ class HiSparseHostPool:
         if self.backing is not None:
             assert self.backing.numel() == size, "HiSparse host pool size changed."
             return self.backing
+        pooled = get_hisparse_backend().allocate_host_pool(size)
+        if pooled is not None:
+            self.backing, self.registered = pooled
+            return self.backing
         config = self.kv_cache_config
         if config.hisparse_shared_host_pool:
             tensor_sizes = [

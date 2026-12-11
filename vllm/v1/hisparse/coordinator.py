@@ -811,6 +811,7 @@ class HiSparseCoordinator:
                     host_block_id=host_block.block_id,
                     resident_block_ids=tuple(block.block_id for block in blocks),
                     restore=restore,
+                    host_block_hash=host_block.block_hash,
                 )
                 self.pending_spills[spill_id] = _PendingSpill(
                     transfer_id=spill_id,
@@ -880,6 +881,7 @@ class HiSparseCoordinator:
                             host_block.block_id * block_size + row_offset
                         ),
                         num_rows=num_rows,
+                        host_block_hash=host_block.block_hash,
                     )
                 )
                 token_position += num_rows

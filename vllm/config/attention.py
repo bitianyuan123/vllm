@@ -32,6 +32,11 @@ class HiSparseConfig:
     resident-only and evicted pages are copied to host at spill time. Prefill
     rows are always mirrored during the forward."""
 
+    onload_backend: Literal["datasystem"] | None = None
+    """Keep host KV pages in DataSystem instead of one pinned host pool. Opt-in
+    and eager: each layer that gathers from the host pool waits for its missing
+    pages, and mirrored or spilled pages are not written back to DataSystem."""
+
 
 @config
 class AttentionConfig:
