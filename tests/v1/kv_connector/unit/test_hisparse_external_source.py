@@ -1,0 +1,414 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Synthetic HiSparse worker tests for CPU or a DataSystem-connected GPU."""
+
+import json
+import os
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+from unittest.mock import patch
+from uuid import uuid4
+
+import torch
+
+from vllm.v1.hisparse.external_prefix import (
+    PrefixLayout,
+    PrefixPage,
+    PrefixScheduler,
+    PrefixWorker,
+)
+from vllm.v1.hisparse.external_source import SourceLayer
+
+
+class TestExternalSource(unittest.TestCase):
+    def setUp(self):
+        config = os.environ.get("HISPARSE_DS_CONFIG")
+        try:
+            from hisparse_onload import PageTransfer, open_store
+        except ImportError as exc:
+            if config:
+                raise
+            self.skipTest(str(exc))
+
+        if config:
+            settings = json.loads(Path(config).read_text())
+            self.connect = lambda: open_store(settings)
+        else:
+            try:
+                from hisparse_onload.testing import NativeKVFixture, fixture_store
+            except ImportError as exc:
+                self.skipTest(str(exc))
+            client = NativeKVFixture()
+            self.connect = lambda: fixture_store(64 << 10, client=client)
+        self.transfer = PageTransfer(self.connect())
+        self.device = torch.device(os.environ.get("HISPARSE_TEST_DEVICE", "cpu"))
+
+    def layer(self, transfer=None):
+        source = SourceLayer(
+            transfer or self.transfer, page_rows=4, row_bytes=16, num_pages=16
+        )
+        self.addCleanup(source.close)
+        return source
+
+    def test_cross_worker_prefix_indexer_and_sparse_decode(self):
+        source = self.layer()
+        # Device layers share backing. The 16 padding bytes per page must survive.
+        payload = (
+            torch.arange(8 * 5 * 16, device=self.device).to(torch.uint8).view(8, 5, 16)
+        )
+        resident = payload[:, :4]
+        index = (
+            torch.arange(16 * 12, device=self.device)
+            .to(torch.uint8)
+            .view(16, 12)[:, :8]
+        )
+        source.mirror(resident, [(4, 4, 8)])
+        layout = PrefixLayout((0, 4, ("kv",)), (1, 8, ("index",)), "test-model-v1")
+        first = PrefixWorker(layout, self.transfer, {"kv": source}, {"index": index}, 8)
+        salt = uuid4().hex
+        keys = layout.keys(range(16), salt)
+        key = keys[0]
+        first.pending = (PrefixPage(key, (1, 2), (3,), "writer", 0),)
+        first.flush()
+        scheduler = PrefixScheduler(self.transfer.store, layout)
+        self.assertEqual(scheduler.matched_pages(layout.keys(range(16), salt)), 1)
+        self.assertEqual(scheduler.matched_pages(layout.keys(range(16), salt + "x")), 0)
+
+        received = self.layer()
+        index_slab = torch.full((16, 12), 255, dtype=torch.uint8, device=self.device)
+        imported_index = index_slab[:, :8]
+        imported_index.zero_()
+        second = PrefixWorker(
+            layout, self.transfer, {"kv": received}, {"index": imported_index}, 8
+        )
+        second.load({"new-request": (PrefixPage(key, (6, 7), (5,), "new-request", 0),)})
+        self.assertEqual(second.drain(), ({"new-request"}, set()))
+        self.assertTrue(torch.equal(index[6:8], imported_index[10:12]))
+        self.assertEqual(imported_index[9].count_nonzero().item(), 0)
+        self.assertTrue((index_slab[:, 8:] == 255).all())
+
+        # One completed decode row shadows the old public version using CoW.
+        received.clone([(7, 8)])
+        received.mirror(resident, [(11, 33, 1)])
+        private = received.pages[8]
+        hot = torch.full_like(payload, 255)
+        dst = hot[:, :4]
+        rows = torch.tensor(
+            [[24, 33, 31], [29, -1, -1]], dtype=torch.int, device=self.device
+        )
+        slots = torch.tensor(
+            [[4, 0, 6], [3, -1, -1]], dtype=torch.int, device=self.device
+        )
+        counts = torch.tensor([2, 1], dtype=torch.int, device=self.device)
+        received.gather_compact(dst, rows, slots, counts)
+        self.assertTrue(torch.equal(dst[1, 0], resident[1, 0]))
+        self.assertTrue(torch.equal(dst[0, 0], resident[2, 3]))
+        self.assertTrue(torch.equal(dst[0, 3], resident[2, 1]))
+        self.assertTrue((dst[1, 2] == 255).all())
+        self.assertTrue((hot[:, 4] == 255).all())
+        received.gather_mask(
+            dst, rows[:1], slots[:1], torch.tensor([[0, 0, 1]], device=self.device)
+        )
+        self.assertTrue(torch.equal(dst[1, 2], resident[2, 3]))
+        if self.device.type == "cuda":
+            self.check_native_resolver(received, resident)
+        received.release(8)
+        self.assertNotIn(8, received.pages)
+        with self.assertRaises((KeyError, ValueError, RuntimeError)):
+            private.owner.store.acquire_read(private.ref)
+        self.assertEqual(self.transfer.store.window_used, 0)
+
+    def check_native_resolver(self, source, resident):
+        import vllm._C  # noqa: F401
+
+        from vllm.v1.hisparse.runtime import (
+            HiSparseCacheHandle,
+            HiSparseRuntime,
+            ResolvedHiSparseConfig,
+        )
+
+        def ids(data):
+            return torch.tensor(data, dtype=torch.int32, device=self.device)
+
+        runtime = HiSparseRuntime(
+            ResolvedHiSparseConfig(top_k=2, device_buffer_size=4, max_union_rows=2),
+            max_num_reqs=1,
+            row_width=16,
+            kv_dtype=torch.uint8,
+            device=self.device,
+            max_swap_rows=1,
+        )
+        raw = torch.zeros(2 * 4 * 16, dtype=torch.int8, device=self.device)
+        runtime.bind_hot_cache(
+            raw,
+            byte_offset=0,
+            block_stride=64,
+            num_blocks=2,
+            block_size=4,
+            block_table=ids([[1]]),
+        )
+        runtime.external_source = source
+        runtime.bind_host_cache(
+            torch.empty((16, 4, 16), dtype=torch.uint8, device="meta")
+        )
+        runtime.request_state_indices = ids([0])
+        cache = HiSparseCacheHandle(runtime)
+        cache.all_context_pages_on_device = False
+        expected = torch.stack((resident[1, 0], resident[2, 3]))
+        for _ in range(2):
+            runtime.begin_forward()
+            slots, counts = cache.resolve_residency(
+                ids([0]),
+                ids([[6, 8]]),
+                ids([[0, 5]]),
+                block_size=4,
+                num_valid_rows=ids([1]),
+                return_valid_counts=True,
+            )
+            torch.testing.assert_close(counts, ids([2]))
+            torch.testing.assert_close(
+                raw.view(torch.uint8).view(-1, 16)[slots[0].long()], expected
+            )
+
+    def test_conflicting_destinations_fail_before_first_copy(self):
+        source = self.layer()
+        data = torch.zeros((4, 4, 16), dtype=torch.uint8, device=self.device)
+        source.mirror(data, [(0, 4, 8)])
+        target = torch.ones_like(data)
+        with self.assertRaisesRegex(ValueError, "same hot slot"):
+            source.gather(target, [(4, 1), (8, 1)])
+        self.assertTrue((target == 1).all())
+        source.clone([(1, 3)])
+        ref = source.pages[1]
+        source.release(1)
+        self.assertEqual(ref.users, 1)
+        source.release(3)
+        self.assertEqual(ref.users, 0)
+
+    def test_private_fork_overwrites_row_zero_and_preserves_other_rows(self):
+        source = self.layer()
+        rows = (
+            torch.arange(3 * 4 * 16, device=self.device).to(torch.uint8).view(3, 4, 16)
+        )
+        source.mirror(rows, [(4, 4, 4)])
+        source.clone([(1, 2)])
+        source.mirror(rows, [(9, 8, 1)])
+        dst = torch.full_like(rows, 255)
+        source.gather(dst, [(4 + i, i) for i in range(8)])
+        self.assertTrue(torch.equal(dst[0], rows[1]))
+        self.assertTrue(torch.equal(dst[1, 0], rows[2, 1]))
+        self.assertTrue(torch.equal(dst[1, 1:], rows[1, 1:]))
+        source.release(2)
+        source.mirror(rows, [(9, 8, 1)])
+        with self.assertRaisesRegex(ValueError, "unwritten"):
+            source.gather(dst, [(9, 4)])
+        with self.assertRaisesRegex(ValueError, "partially written"):
+            source.share(2, "incomplete")
+
+    def test_second_producer_keeps_its_own_computed_rows(self):
+        layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("index",)), "test")
+        key = uuid4().hex
+        first = self.layer()
+        second = self.layer()
+        for source, value in [(first, 1), (second, 2)]:
+            rows = torch.full((3, 4, 16), value, dtype=torch.uint8, device=self.device)
+            source.mirror(rows, [(4, 4, 4)])
+            index = rows[:, 0]
+            worker = PrefixWorker(
+                layout, self.transfer, {"kv": source}, {"index": index}, 3
+            )
+            worker.pending = (PrefixPage(key, (1,), (1,), "writer", 0),)
+            worker.flush()
+        self.assertIsNone(first.pages[1].owner)
+        self.assertIsNotNone(second.pages[1].owner)
+        target = torch.zeros_like(rows)
+        first.gather(target, [(4, 0)])
+        second.gather(target, [(4, 1)])
+        self.assertTrue((target[0, 0] == 1).all())
+        self.assertTrue((target[0, 1] == 2).all())
+
+    def test_same_batch_prefix_candidates(self):
+        layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("index",)), "test")
+        key = layout.keys(range(4), uuid4().hex)[0]
+        rows = torch.ones((3, 4, 16), dtype=torch.uint8, device=self.device)
+        rows[2].fill_(2)
+        source = self.layer()
+        source.mirror(rows, [(4, 4, 3)])
+        self.assertEqual(self.transfer.store.resolve([key]), [None])
+        source.mirror(rows, [(7, 7, 1), (8, 8, 4)])
+        worker = PrefixWorker(
+            layout, self.transfer, {"kv": source}, {"index": rows[:, 0]}, 3
+        )
+        worker.pending = tuple(
+            PrefixPage(key, (block,), (block,), str(block), 0) for block in (1, 2)
+        )
+        store = self.transfer.store
+        with patch.object(
+            store, "prefix_candidate", wraps=store.prefix_candidate
+        ) as put:
+            worker.flush()
+            put.assert_called_once_with(key, roles=layout.shards)
+        self.assertEqual(worker.verified_pages, {"1": 1, "2": None})
+        self.assertIsNone(source.pages[1].owner)
+        self.assertIsNotNone(source.pages[2].owner)
+        target = torch.zeros_like(rows)
+        source.gather(target, [(7, 0), (11, 1)])
+        torch.testing.assert_close(target[0, :2], rows[1:3, 3])
+
+    def _flush_after_first_miss(self, worker, barrier):
+        store = worker.transfer.store
+        resolve = store.resolve
+        first_lookup = True
+
+        def lookup(keys):
+            nonlocal first_lookup
+            current = resolve(keys)
+            if first_lookup:
+                first_lookup = False
+                self.assertEqual(current, [None])
+                barrier.wait()
+            return current
+
+        with patch.object(store, "resolve", lookup):
+            worker.flush()
+
+    def test_concurrent_prefix_candidates(self):
+        from hisparse_onload import PageTransfer
+
+        layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("index",)), "test")
+        for difference in ("kv", "index", "identical"):
+            with self.subTest(difference=difference):
+                key, next_key = layout.keys(range(8), uuid4().hex)
+                barrier = Barrier(2, timeout=30)
+                workers = {}
+                values = {}
+                for i, writer in enumerate(("a", "b")):
+                    transfer = PageTransfer(self.connect())
+                    source = self.layer(transfer)
+                    kv_byte = 1 + i * (difference == "kv")
+                    index_byte = 3 + i * (difference == "index")
+                    values[writer] = (kv_byte, index_byte)
+                    rows = torch.full(
+                        (3, 4, 16), kv_byte, device=self.device, dtype=torch.uint8
+                    )
+                    index = torch.full_like(rows[:, 0], index_byte)
+                    source.mirror(rows, [(4, 4, 8)])
+                    workers[writer] = PrefixWorker(
+                        layout, transfer, {"kv": source}, {"index": index}, 3
+                    )
+                    workers[writer].pending = (PrefixPage(key, (1,), (1,), writer, 0),)
+
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    futures = [
+                        executor.submit(self._flush_after_first_miss, worker, barrier)
+                        for worker in workers.values()
+                    ]
+                    for future in futures:
+                        future.result()
+
+                (winner,) = self.transfer.store.resolve([key])
+                payload = []
+                for role in ("source/kv/0", "index/index/0"):
+                    with self.transfer.store.acquire_read(winner[role]) as lease:
+                        data = bytes(lease.view)
+                    self.assertEqual(data, data[:1] * len(data))
+                    payload.append(data[0])
+                self.assertIn(tuple(payload), values.values())
+                for writer, worker in workers.items():
+                    matches = values[writer] == tuple(payload)
+                    source = worker.sources["kv"]
+                    self.assertEqual(source.pages[1].owner is None, matches)
+                    self.assertEqual(
+                        worker.verified_pages[writer], 1 if matches else None
+                    )
+                    if not matches:
+                        worker.pending = (PrefixPage(next_key, (2,), (2,), writer, 1),)
+                        worker.flush()
+                        self.assertEqual(
+                            self.transfer.store.resolve([next_key]), [None]
+                        )
+
+    def test_only_verified_history_can_publish_a_later_step(self):
+        for difference in ("kv", "index", "identical"):
+            with self.subTest(difference=difference):
+                layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("index",)), "test")
+                first_key, next_key = layout.keys(range(8), uuid4().hex)
+                workers = {}
+                for writer in ("first", "second"):
+                    source = self.layer()
+                    rows = torch.ones((4, 4, 16), dtype=torch.uint8, device=self.device)
+                    index = torch.ones((4, 16), dtype=torch.uint8, device=self.device)
+                    if writer == "second" and difference == "kv":
+                        rows[1, 0, 0] = 7
+                    if writer == "second" and difference == "index":
+                        index[1, 0] = 9
+                    source.mirror(rows, [(4, 4, 8)])
+                    worker = PrefixWorker(
+                        layout, self.transfer, {"kv": source}, {"index": index}, 4
+                    )
+                    workers[writer] = worker
+                    worker.pending = (PrefixPage(first_key, (1,), (1,), writer, 0),)
+                    worker.flush()
+                worker.pending = (PrefixPage(next_key, (2,), (2,), "second", 1),)
+                worker.flush()
+                (manifest,) = self.transfer.store.resolve([next_key])
+                if difference == "identical":
+                    self.assertIsNotNone(manifest)
+                    self.assertIsNone(source.pages[2].owner)
+                    continue
+                self.assertIsNone(manifest)
+                self.assertIsNotNone(source.pages[1].owner)
+                self.assertIsNotNone(source.pages[2].owner)
+                original = workers["first"]
+                original.pending = (PrefixPage(next_key, (2,), (2,), "first", 1),)
+                original.flush()
+                self.assertIsNotNone(self.transfer.store.resolve([next_key])[0])
+                # A new request hitting this physical local page must verify its bytes.
+                worker.load(
+                    {
+                        "mixed": (
+                            PrefixPage(
+                                first_key, (1,), (1,), "mixed", 0, verify_only=True
+                            ),
+                            PrefixPage(next_key, (2,), (2,), "mixed", 1),
+                        )
+                    }
+                )
+                self.assertEqual(worker.drain(), ({"mixed"}, {"mixed"}))
+                self.assertIsNone(worker.verified_pages["mixed"])
+
+    def test_undrained_worker_rejects_next_step(self):
+        from hisparse_onload import DrainError
+
+        from vllm.v1.hisparse.external_source import TransferGuard
+
+        guard = TransferGuard()
+        with self.assertRaises(DrainError), guard:
+            raise DrainError("injected completion timeout")
+        with self.assertRaisesRegex(RuntimeError, "restart"):
+            guard.check()
+
+    def test_missing_indexer_is_a_failed_receive(self):
+        layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("index",)), "test-model-v1")
+        key = uuid4().hex
+        ref = self.transfer.store.put(key + "/source", bytes(64))
+        self.transfer.store.publish_manifest(
+            key, {"source/kv/0": ref}, op_id=key + "/publish"
+        )
+        layer = self.layer()
+        worker = PrefixWorker(
+            layout,
+            self.transfer,
+            {"kv": layer},
+            {"index": torch.empty((8, 32), device=self.device)},
+            8,
+        )
+        worker.load({"req": (PrefixPage(key, (1,), (2,), "req", 0),)})
+        self.assertEqual(worker.drain(), ({"req"}, {"req"}))
+        self.assertFalse(layer.pages)
+
+
+if __name__ == "__main__":
+    unittest.main()

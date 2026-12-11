@@ -14,6 +14,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
     KVConnectorRole,
+    KVConnectorTransferResults,
     KVConnectorWorkerMetadata,
     SupportsHMA,
 )
@@ -35,6 +36,8 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+from vllm.v1.hisparse.external_prefix import PrefixLayout, PrefixPage, PrefixScheduler
+from vllm.v1.hisparse.external_source import source_store_config
 from vllm.v1.hisparse.layout import get_hisparse_steady_state_concurrency
 from vllm.v1.hisparse.types import (
     HiSparseResidencyUpdate,
@@ -61,6 +64,10 @@ class HiSparseConnectorMetadata(KVConnectorMetadata):
     row_mirrors: dict[str, tuple[HiSparseRowMirror, ...]]
     all_context_pages_on_device: bool
     residency_updates: dict[str, HiSparseResidencyUpdate]
+    prefix_loads: dict[str, tuple[PrefixPage, ...]] | None = None
+    prefix_saves: tuple[PrefixPage, ...] = ()
+    released_sources: tuple[int, ...] = ()
+    finished_prefix_requests: tuple[str, ...] = ()
 
 
 @dataclass
@@ -105,6 +112,7 @@ class HiSparseConnectorScheduler:
         self.draft_kv_lookahead = draft_kv_lookahead
         self.import_step_tokens = import_step_tokens
         self.requests: dict[str, Request] = {}
+        self.external: PrefixScheduler | None = None
 
     def bind_coordinator(self, coordinator: HiSparseCoordinator) -> None:
         assert self.coordinator is None
@@ -190,6 +198,11 @@ class HiSparseConnectorScheduler:
                     ),
                 ),
             )
+        loads, saves, releases = (None, (), ())
+        if self.external is not None:
+            loads, saves = self.external.commands(self.requests, scheduled_requests)
+            releases = tuple(self.external.releases)
+            self.external.releases.clear()
         return HiSparseConnectorMetadata(
             command,
             host_cow_copies,
@@ -199,10 +212,22 @@ class HiSparseConnectorScheduler:
             self.coordinator.take_residency_updates(
                 scheduler_output.num_scheduled_tokens
             ),
+            loads,
+            saves,
+            releases,
+            tuple(scheduler_output.finished_req_ids)
+            if self.external is not None
+            else (),
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         assert self.coordinator is not None
+        if self.external is not None:
+            self.external.failed.update(
+                req
+                for req in connector_output.failed_recving or ()
+                if req in self.requests
+            )
         for request_id in connector_output.finished_recving or ():
             self.coordinator.finish_host_import(
                 request_id,
@@ -256,6 +281,16 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
                     else 0
                 ),
             )
+            config = source_store_config(vllm_config)
+            if config is not None:
+                from hisparse_onload import open_store
+
+                share_prefixes = vllm_config.cache_config.enable_prefix_caching
+                self.connector_scheduler.external = PrefixScheduler(
+                    open_store(config, require_prefix_candidate=share_prefixes),
+                    PrefixLayout.from_config(vllm_config, kv_cache_config),
+                    enabled=share_prefixes,
+                )
             max_model_len = vllm_config.model_config.max_model_len
             steady_concurrency = get_hisparse_steady_state_concurrency(
                 vllm_config, kv_cache_config
@@ -275,6 +310,8 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
 
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
         assert self.connector_scheduler is not None
+        if self.connector_scheduler.external is not None:
+            self.connector_scheduler.external.manager = kv_cache_manager
         self.connector_scheduler.bind_coordinator(
             get_hisparse_coordinator(
                 kv_cache_manager,
@@ -283,6 +320,13 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
             )
         )
 
+        if self.connector_scheduler.external is not None:
+            coordinator = self.connector_scheduler.coordinator
+            coordinator.prompt_prefix_only = True
+            coordinator.host_manager.block_pool.released_sources = (
+                self.connector_scheduler.external.releases
+            )
+
     @property
     def requires_kv_delivery(self) -> bool:
         return False
@@ -290,7 +334,11 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
     def has_pending_push_work(self) -> bool:
         assert self.connector_scheduler is not None
         assert self.connector_scheduler.coordinator is not None
-        return self.connector_scheduler.coordinator.has_pending_work()
+        external = self.connector_scheduler.external
+        return (
+            bool(external and (external.releases or external.loads))
+            or self.connector_scheduler.coordinator.has_pending_work()
+        )
 
     def has_pending_block_frees(self) -> bool:
         assert self.connector_scheduler is not None
@@ -392,7 +440,21 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
-        return 0, False
+        assert self.connector_scheduler is not None
+        external = self.connector_scheduler.external
+        return external.match(request, num_computed_tokens) if external else (0, False)
+
+    def get_transfer_results(
+        self, finished_req_ids: set[str]
+    ) -> KVConnectorTransferResults:
+        assert self.connector_worker is not None
+        prefix = self.connector_worker.prefix
+        if prefix is None:
+            return super().get_transfer_results(finished_req_ids)
+        finished, failed = prefix.drain()
+        return KVConnectorTransferResults(
+            finished_recving=finished, failed_recving=failed
+        )
 
     def update_state_after_alloc(
         self,
@@ -401,6 +463,10 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         num_external_tokens: int,
     ) -> None:
         assert self.connector_scheduler is not None
+        if self.connector_scheduler.external is not None:
+            self.connector_scheduler.external.allocate(
+                request, blocks, num_external_tokens
+            )
         self.connector_scheduler.requests[request.request_id] = request
 
     def build_connector_meta(
@@ -419,5 +485,7 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
+        if self.connector_scheduler.external is not None:
+            self.connector_scheduler.external.finish(request.request_id)
         self.connector_scheduler.requests.pop(request.request_id, None)
         return False, None

@@ -20,6 +20,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseHotManager,
 )
 from vllm.v1.hisparse.backend import get_hisparse_backend
+from vllm.v1.hisparse.external_source import SourceLayer
 from vllm.v1.hisparse.layout import (
     HISPARSE_DEVICE_SUFFIX,
     HISPARSE_HOT_SUFFIX,
@@ -402,7 +403,19 @@ def bind_hisparse_kv_caches(
                         "HiSparse sparse GQA requires unpadded, "
                         "contiguous token rows in the host KV cache."
                     ) from error
+            external_source = (
+                SourceLayer(
+                    host_pool.external_transfer,
+                    host_cache.shape[1],
+                    host_cache.shape[2] * host_cache.element_size(),
+                    host_cache.shape[0],
+                    guard=host_pool.external_guard,
+                )
+                if getattr(host_pool, "external_transfer", None) is not None
+                else None
+            )
             for handle in (cache_handle, *readers):
+                handle.runtime.external_source = external_source
                 handle.draft_layer = forward_context[layer_name].is_draft_layer
                 handle.runtime.host_pool = host_pool
                 handle.runtime.bind_host_cache(

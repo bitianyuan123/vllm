@@ -81,6 +81,48 @@ footprint. Host-pool metrics are listed in
 | Evict | The pool handing a released block to another allocation, which destroys any GPU copy it held. |
 | Residency update | The scheduler telling the worker which GPU block, if any, each of a request's pages is read from (`take_residency_updates`). The block table stays append-only. |
 
+## DataSystem source for sparse MLA
+
+The optional DataSystem source keeps historical KV in the pool. The worker
+leases a page and gathers the selected rows into its GPU hot slots. Configure
+`hisparse_source_store` under `HiSparseConnector.kv_connector_extra_config`
+alongside `host_pool_gib`. The latter sets logical history capacity.
+`window_bytes` bounds active SDK read/write leases on the host and must fit
+the largest required page.
+
+Use a single CUDA rank with eager execution, single-token decode and
+`HiSparseConnector` as the sole connector. Install `hisparse-onload` and a
+Yuanrong DataSystem SDK that supplies `HiSparseStore.prefix_candidate` on
+both the scheduler and the worker. Example connector options for a local
+reader and a separate write owner:
+
+```json
+{
+  "kv_connector": "HiSparseConnector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "host_pool_gib": 8,
+    "hisparse_source_store": {
+      "local": {"host": "127.0.0.1", "port": 31501},
+      "owner": {"host": "192.0.2.10", "port": 31501},
+      "namespace": "mla-revision-1",
+      "window_bytes": 67108864
+    }
+  }
+}
+```
+
+Replace the endpoints and namespace for your deployment. For cross-request
+prefix caching, keep `attention_config.hisparse_config.eager_host_mirror`
+enabled (the default). A complete prefix includes its indexer state. Concurrent
+requests with different computed bytes keep their own versions. Newly decoded
+rows stay private. Set `durable` in the source configuration to require
+write-through confirmation from a configured DataSystem L2 backend.
+To reclaim a producer's partial uploads after a process crash, configure
+`candidate_journal_dir` on persistent storage local to that producer. Once
+the writer and its outstanding requests have stopped, use the same DataSystem
+owner and namespace to reconcile its candidate records.
+
 ## QSA models
 
 For Qwen4Exp QSA models, configure `HiSparseConnector` to offload the main K/V

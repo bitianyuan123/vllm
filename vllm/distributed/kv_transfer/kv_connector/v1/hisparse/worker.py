@@ -22,10 +22,12 @@ from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tp_group,
 )
+from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
 from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.binding import get_kv_sharing_readers
+from vllm.v1.hisparse.external_prefix import PrefixLayout, PrefixWorker
 from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
@@ -47,6 +49,9 @@ if TYPE_CHECKING:
         HiSparseConnectorMetadata,
     )
     from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+
+
+logger = init_logger(__name__)
 
 
 class _DMADescriptors(NamedTuple):
@@ -194,6 +199,8 @@ def _create_hisparse_host_events(
 class HiSparseConnectorWorker:
     """Own HiSparse host/hot state and execute its worker-side transfers."""
 
+    prefix: PrefixWorker | None = None
+    external_sources = ()
     _in_step = False
     kv_sharing_handles: tuple[HiSparseCacheHandle, ...] = ()
 
@@ -255,6 +262,17 @@ class HiSparseConnectorWorker:
                 is_host_writer=is_host_writer,
                 host_leader_rank=host_leader_rank,
             )
+            if self.external_sources:
+                layout = PrefixLayout.from_config(
+                    self.vllm_config, self.kv_cache_config
+                )
+                self.prefix = PrefixWorker(
+                    layout,
+                    host_pool.external_transfer,
+                    dict(zip(cache_layer_names, self.external_sources, strict=True)),
+                    {name: kv_caches[name] for name in layout.indexers},
+                    self.kv_cache_config.num_blocks,
+                )
         except Exception:
             release_pinned_state(
                 pinned_host_pools,
@@ -399,6 +417,12 @@ class HiSparseConnectorWorker:
             device_caches.append(cache.view.cache)
         self.host_caches = host_caches
         self.device_caches = tuple(device_caches)
+        self.external_sources = (
+            tuple(handle.runtime.external_source for handle in self.cache_handles)
+            if getattr(self.cache_handles[0].runtime, "external_source", None)
+            is not None
+            else ()
+        )
 
         for device_cache, host_cache in zip(device_caches, host_caches):
             row_bytes = device_cache.shape[-1] * device_cache.element_size()
@@ -410,7 +434,7 @@ class HiSparseConnectorWorker:
                 raise RuntimeError("HiSparse DMA requires contiguous device rows.")
             if (
                 host_cache.ndim != 2
-                or not host_cache.is_contiguous()
+                or (not self.external_sources and not host_cache.is_contiguous())
                 or host_cache.shape[1] * host_cache.element_size() != row_bytes
             ):
                 raise RuntimeError("HiSparse DMA requires contiguous host rows.")
@@ -422,6 +446,8 @@ class HiSparseConnectorWorker:
         request_ids: list[str] | None = None,
         num_tokens: int = 0,
     ) -> None:
+        if self.prefix is not None:
+            self.prefix.guard.check()
         self._stage_row_mirror_mapping(num_tokens)
         self._finish_previous_step()
         previous_host_write_event = self.host_write_event
@@ -444,7 +470,18 @@ class HiSparseConnectorWorker:
             handle.all_context_pages_on_device = metadata.all_context_pages_on_device
         for handle in self.kv_sharing_handles:
             handle.all_context_pages_on_device = metadata.all_context_pages_on_device
+        if self.prefix is not None:
+            for source in self.external_sources:
+                source.retry_releases()
+                for block in metadata.released_sources:
+                    source.release(block)
         self._copy_host_blocks(metadata.host_cow_copies, previous_host_write_event)
+        if self.prefix is not None:
+            for req_id in metadata.finished_prefix_requests:
+                self.prefix.verified_pages.pop(req_id, None)
+            with self.prefix.guard:
+                self.prefix.load(metadata.prefix_loads or {})
+            self.prefix.pending = metadata.prefix_saves
         transfers = (
             metadata.command.page_transfers if metadata.command is not None else []
         )
@@ -537,11 +574,13 @@ class HiSparseConnectorWorker:
         )
         if self.is_host_writer:
             previous_host_write_event.synchronize()
-            copy_kv_cache_blocks_inplace(
-                self.host_caches,
-                self.host_num_blocks,
-                host_cow_copies,
-            )
+            if self.external_sources:
+                for source in self.external_sources:
+                    source.clone(host_cow_copies)
+            else:
+                copy_kv_cache_blocks_inplace(
+                    self.host_caches, self.host_num_blocks, host_cow_copies
+                )
         if self.shared_host_region is not None:
             get_tp_group().barrier()
 
@@ -585,6 +624,11 @@ class HiSparseConnectorWorker:
             and not self._metrics_pending
             and not self.backend.is_current_stream_capturing()
         ):
+            if self.prefix is not None and self.prefix.transfer.profile:
+                logger.info(
+                    "HiSparse DataSystem transfer counters %s",
+                    self.prefix.transfer.stats(),
+                )
             compute_stream = torch.accelerator.current_stream()
             for runtime in self.leader_runtimes:
                 group = runtime.index_group
@@ -668,6 +712,21 @@ class HiSparseConnectorWorker:
         ):
             return
         mirrors = self._row_mirrors
+        if self.external_sources:
+            stream = torch.cuda.current_stream()
+            if ready_event is not None:
+                stream.wait_event(ready_event)
+            for index in layer_indices:
+                group = self.cache_handles[index].runtime.device_group_index
+                self.external_sources[index].mirror(
+                    self.device_caches[index],
+                    (
+                        (m.source_starts[group], m.destination_start, m.num_rows)
+                        for m in mirrors
+                    ),
+                    stream,
+                )
+            return
         num_layers = len(layer_indices)
         descriptor_count = len(mirrors) * num_layers
         descriptors = self._acquire_dma_descriptors(descriptor_count)
@@ -771,6 +830,9 @@ class HiSparseConnectorWorker:
         """
         if not transfers:
             return
+        if self.external_sources:
+            self._transfer_external_pages(transfers, restore=True)
+            return
         num_layers = len(self.cache_handles)
         descriptor_count = len(transfers) * num_layers
         descriptors = self._acquire_dma_descriptors(descriptor_count)
@@ -823,8 +885,33 @@ class HiSparseConnectorWorker:
         else:
             self._enqueue_transfers(transfers)
 
+    def _transfer_external_pages(
+        self, transfers: list[HiSparsePageTransfer], *, restore: bool
+    ) -> None:
+        stream = torch.cuda.current_stream()
+        size = self.kernel_block_size
+        for index, source in enumerate(self.external_sources):
+            group = self.cache_handles[index].runtime.device_group_index
+            device_cache = self.device_caches[index]
+            for transfer in transfers:
+                src = transfer.host_block_id * size
+                dst = transfer.device_block_ids[group] * size
+                if restore:
+                    source.gather(
+                        device_cache,
+                        ((src + i, dst + i) for i in range(size)),
+                        stream,
+                        require_valid=False,
+                    )
+                else:
+                    source.mirror(device_cache, [(dst, src, size)], stream)
+        self._record_transfer_completion(transfers, stream=stream)
+
     def _enqueue_transfers(self, transfers: list[HiSparsePageTransfer]) -> None:
         if not transfers or not self.is_host_writer:
+            return
+        if self.external_sources:
+            self._transfer_external_pages(transfers, restore=False)
             return
         num_layers = len(self.cache_handles)
         descriptor_count = len(transfers) * num_layers
@@ -952,6 +1039,9 @@ class HiSparseConnectorWorker:
         compute_stream = torch.accelerator.current_stream()
         self._forward_ready_event.record()
         self._finish_mirror_phase(self._forward_ready_event)
+        if self.prefix is not None:
+            with self.prefix.guard:
+                self.prefix.flush()
         self._in_step = False
         if self.is_host_writer:
             if self._dma_submitted:
@@ -1008,6 +1098,8 @@ class HiSparseConnectorWorker:
             self.pinned_host_pools,
             self.shared_host_region,
         )
+        for source in self.external_sources:
+            source.close()
         for cache in self.cache_handles:
             cache.unbind_cache()
         drop_hisparse_host_pool(self.vllm_config)

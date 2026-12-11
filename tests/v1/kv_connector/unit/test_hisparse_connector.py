@@ -42,6 +42,109 @@ from vllm.v1.metrics.stats import KVCacheEvictionEvent
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
 
+@pytest.mark.parametrize(
+    ("cache_prefixes", "external_source"),
+    [(True, True), (True, False), (False, True)],
+)
+def test_hisparse_lazy_mirror_with_external_prefixes(
+    monkeypatch, cache_prefixes, external_source
+):
+    from vllm.config import (
+        AttentionConfig,
+        CacheConfig,
+        HiSparseConfig,
+        KVTransferConfig,
+        VllmConfig,
+    )
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "support_hybrid_kv_cache", lambda: True)
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    extra = {"hisparse_source_store": {}} if external_source else {}
+    options = dict(
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig(eager_host_mirror=False)
+        ),
+        cache_config=CacheConfig(enable_prefix_caching=cache_prefixes),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="HiSparseConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"host_pool_gib": 1, **extra},
+        ),
+    )
+    if cache_prefixes and external_source:
+        with pytest.raises(ValueError, match="eager_host_mirror=True"):
+            VllmConfig(**options)
+    else:
+        config = VllmConfig(**options)
+        assert not config.attention_config.hisparse_config.eager_host_mirror
+
+
+def test_external_prefix_rejects_lazy_mirror_on_startup(tmp_path):
+    from transformers import DeepseekV3Config
+
+    from vllm import LLM
+
+    model = DeepseekV3Config(
+        num_hidden_layers=2, hidden_size=256, num_attention_heads=8
+    )
+    model.architectures = ["DeepseekV3ForCausalLM"]
+    model.index_topk = 128
+    model.save_pretrained(tmp_path)
+    with pytest.raises(ValueError, match="eager_host_mirror=True"):
+        LLM(
+            str(tmp_path),
+            skip_tokenizer_init=True,
+            load_format="dummy",
+            max_model_len=320,
+            dtype="bfloat16",
+            enforce_eager=True,
+            enable_prefix_caching=True,
+            attention_config={"hisparse_config": {"eager_host_mirror": False}},
+            kv_transfer_config={
+                "kv_connector": "HiSparseConnector",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": {
+                    "host_pool_gib": 1,
+                    "hisparse_source_store": {},
+                },
+            },
+        )
+
+
+def test_last_single_token_prefill_chunk_schedules_only_a_complete_prefix():
+    from tests.v1.core.test_prefix_caching import (
+        HISPARSE_BLOCK_SIZE,
+        make_hisparse_kv_cache_manager,
+        make_request,
+        sha256,
+    )
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+    from vllm.v1.hisparse.external_prefix import PrefixLayout, PrefixScheduler
+
+    rows = HISPARSE_BLOCK_SIZE
+    init_none_hash(sha256)
+    request = make_request("prompt", list(range(rows)), rows, sha256)
+    manager = make_hisparse_kv_cache_manager(16, host_num_blocks=8)
+    layout = PrefixLayout((0, rows, ("source",)), (1, rows, ("indexer",)), "test")
+    scheduler = PrefixScheduler(MagicMock(), layout)
+    scheduler.manager = manager
+    requests = {request.request_id: request}
+    assert manager.allocate_slots(request, num_new_tokens=rows - 1) is not None
+    assert scheduler.commands(requests, [("prompt", 0, rows - 1)]) == ({}, ())
+    request.num_computed_tokens = rows - 1
+    assert manager.allocate_slots(request, num_new_tokens=1) is not None
+    _, (save,) = scheduler.commands(requests, [("prompt", rows - 1, 1)])
+    source, index, *_ = manager.get_block_ids("prompt")
+    assert save.source_blocks == tuple(source)
+    assert save.index_blocks == tuple(index)
+    assert (save.key,) == layout.keys(request.prompt_token_ids, request.cache_salt)
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_cache_manager_binding_preserves_hisparse_and_legacy_pool_hooks(
     nested, monkeypatch: pytest.MonkeyPatch
@@ -567,3 +670,68 @@ def test_residency_updates_persist_by_state_row():
 
     assert table[0, [0, 2]].tolist() == [[4, 5, 0, 0], [1, 0, 3, 6]]
     assert table[1, [0, 2]].tolist() == [[14, 15, 0, 0], [11, 0, 13, 16]]
+
+
+def test_datasystem_matches_only_extra_complete_prompt_blocks():
+    fixture = pytest.importorskip("onload_tests.fixture")
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+    from vllm.v1.hisparse.external_prefix import PrefixLayout, PrefixScheduler
+    from vllm.v1.request import Request
+
+    layout = PrefixLayout((0, 4, ("kv",)), (1, 8, ("index",)), "test")
+    store = fixture.fixture_store(4096)
+    scheduler = PrefixScheduler(store, layout)
+    request = Request("consumer", list(range(25)), SamplingParams(max_tokens=1), None)
+    keys = layout.keys(request.prompt_token_ids, request.cache_salt)
+    for i, key in enumerate(keys):
+        ref = store.put(f"data/{i}", bytes([i]))
+        shards = {name: ref for name in layout.shards}
+        if i == 2:
+            del shards["index/index/0"]
+        store.publish_manifest(key, shards, op_id=f"page/{i}")
+
+    assert scheduler.match(request, 8) == (8, True)
+    blocks = KVCacheBlocks(
+        (
+            [KVCacheBlock(i) for i in (3, 4, 1, 2)],
+            [KVCacheBlock(i) for i in (7, 8)],
+        )
+    )
+    scheduler.allocate(request, blocks, 8)
+    imports, writes = scheduler.commands({request.request_id: request}, ())
+    history, page = imports[request.request_id]
+    assert history.verify_only and history.position == 0
+    assert history.key == keys[0]
+    assert not page.verify_only
+    assert page.key == keys[1]
+    assert page.source_blocks == (1, 2)
+    assert page.index_blocks == (8,)
+    assert not writes
+    assert scheduler.match(request, 16) == (0, False)
+
+    other_tenant = Request(
+        "other", list(range(25)), SamplingParams(max_tokens=1), None, cache_salt="other"
+    )
+    assert scheduler.match(other_tenant, 0) == (0, False)
+    all_prompt = Request("short", list(range(16)), SamplingParams(max_tokens=1), None)
+    assert scheduler.match(all_prompt, 0) == (8, True)
+
+
+def test_external_source_release_distinguishes_physical_pools():
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
+
+    device = BlockPool(8, False, 4)
+    host = SharedEventQueueBlockPool(8, False, 4, event_owner=device)
+    host.released_sources = set()
+    (local,) = host.get_new_blocks(1)
+    (foreign,) = device.get_new_blocks(1)
+    assert local.block_id == foreign.block_id
+    host.released_sources.clear()
+    host.free_blocks([foreign])
+    assert not host.released_sources
+    assert local.ref_cnt == 1
+    host.free_blocks([local])
+    assert host.released_sources == {local.block_id}

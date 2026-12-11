@@ -1,0 +1,307 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Page-backed source rows for the eager HiSparse worker."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from itertools import count
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
+
+import torch
+
+if TYPE_CHECKING:
+    from hisparse_onload import PageTransfer
+    from yr.datasystem.hisparse import ObjectRef, PrivateRequest
+
+    from vllm.config import VllmConfig
+    from vllm.v1.hisparse.external_prefix import PrefixBinding
+
+
+def source_store_config(vllm_config: VllmConfig) -> dict[str, Any] | None:
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if transfer is None:
+        return None
+    extra = transfer.kv_connector_extra_config
+    if transfer.kv_connector == "MultiConnector" and any(
+        "hisparse_source_store" in child.get("kv_connector_extra_config", {})
+        for child in extra.get("connectors", ())
+    ):
+        raise ValueError(
+            "The DataSystem HiSparse source requires HiSparseConnector alone."
+        )
+    config = extra.get("hisparse_source_store")
+    if config is not None and not isinstance(config, dict):
+        raise ValueError(
+            "hisparse_source_store must be a DataSystem client configuration"
+        )
+    if config is not None and (
+        transfer.kv_connector != "HiSparseConnector"
+        or not vllm_config.model_config.enforce_eager
+        or not vllm_config.model_config.use_mla
+        or vllm_config.speculative_config is not None
+        or vllm_config.parallel_config.world_size != 1
+    ):
+        raise ValueError(
+            "The DataSystem source requires eager, single-rank MLA HiSparse "
+            "with speculative decoding disabled."
+        )
+    return config
+
+
+class TransferGuard:
+    def __init__(self):
+        self.error = None
+
+    def check(self):
+        if self.error is not None:
+            raise RuntimeError(
+                "HiSparse worker requires restart after failed DMA drain"
+            ) from self.error
+
+    def __enter__(self):
+        self.check()
+
+    def __exit__(self, kind, error, traceback):
+        from hisparse_onload import DrainError
+
+        if isinstance(error, DrainError):
+            self.error = error
+
+
+@dataclass
+class Page:
+    ref: ObjectRef
+    transfer: PageTransfer
+    valid: int
+    owner: PrivateRequest | None = None
+    binding: PrefixBinding | None = None
+    users: int = 0
+
+
+class SourceLayer:
+    def __init__(
+        self,
+        transfer: PageTransfer,
+        page_rows: int,
+        row_bytes: int,
+        num_pages: int,
+        guard: TransferGuard | None = None,
+    ):
+        from hisparse_onload import RowLayout
+
+        self.public = transfer
+        self.guard = guard if guard is not None else TransferGuard()
+        self.layout = RowLayout.linear(page_rows, row_bytes)
+        self.page_rows = page_rows
+        self.full_mask = (1 << page_rows) - 1
+        self.page_bytes = page_rows * row_bytes
+        if self.page_bytes > transfer.store.window_bytes:
+            raise ValueError(
+                "DataSystem window_bytes must accommodate one sparse KV page"
+            )
+        self.num_pages = num_pages
+        self.pages: dict[int, Page] = {}
+        self.retired = []
+        self.writer_id = uuid4().hex
+        self.sequence = count()
+
+    def _check_page(self, block):
+        if not 0 < block < self.num_pages:
+            raise IndexError(f"HiSparse source block {block} is out of range")
+
+    def mirror(self, source, runs, stream=None):
+        changes = defaultdict(dict)
+        for src, dst, count_rows in runs:
+            if (
+                count_rows < 0
+                or src < 0
+                or src + count_rows > source.shape[0] * source.shape[1]
+            ):
+                raise IndexError("HiSparse mirror source is out of range")
+            for i in range(count_rows):
+                block, row = divmod(dst + i, self.page_rows)
+                self._check_page(block)
+                if changes[block].setdefault(row, src + i) != src + i:
+                    raise ValueError(
+                        "Different resident rows target the same source slot"
+                    )
+        layout = self._tensor_layout(source)
+        raw = self._raw(source)
+        for block, rows in changes.items():
+            self._write(block, rows, raw, layout, stream)
+
+    def _write(self, block, rows, raw, layout, stream):
+        from hisparse_onload import DrainError
+
+        base = self.pages.get(block) if len(rows) < self.page_rows else None
+        owner = self.public.store.private_request()
+        transfer = self.public.for_store(owner.store)
+        pairs = [(src, dst) for dst, src in rows.items()]
+        op_id = f"{self.writer_id}-{next(self.sequence)}"
+        try:
+            with self.guard:
+                ref = transfer.write(
+                    op_id,
+                    raw,
+                    layout,
+                    self.layout,
+                    pairs,
+                    self.page_bytes,
+                    stream=stream,
+                    base_ref=base.ref if base else None,
+                    base_store=base.transfer.store if base else None,
+                )
+        except DrainError:
+            raise
+        except Exception:
+            owner.close()
+            raise
+        valid = base.valid if base else 0
+        for row in rows:
+            valid |= 1 << row
+        self._replace(block, Page(ref, transfer, valid, owner=owner))
+
+    def retry_releases(self):
+        while self.retired:
+            page = self.retired[-1]
+            if page.owner is not None:
+                page.owner.close()
+            else:
+                page.binding.drop()
+            self.retired.pop()
+
+    def _drop(self, page):
+        page.users -= 1
+        if page.users == 0:
+            self.retired.append(page)
+            self.retry_releases()
+
+    def _replace(self, block: int, page: Page | None) -> None:
+        previous = self.pages.get(block)
+        if page is not None:
+            page.users += 1
+            self.pages[block] = page
+        else:
+            self.pages.pop(block, None)
+        if previous is not None:
+            self._drop(previous)
+
+    def release(self, block):
+        self._replace(block, None)
+
+    def close(self):
+        self.guard.check()
+        for block in tuple(self.pages):
+            self.release(block)
+        self.retry_releases()
+
+    def bind_public(self, block: int, ref: ObjectRef, binding: PrefixBinding) -> None:
+        self._check_page(block)
+        if ref.size != self.page_bytes:
+            raise ValueError("HiSparse prefix KV page size mismatch")
+        binding.hold()
+        self._replace(block, Page(ref, self.public, self.full_mask, binding=binding))
+
+    def share(self, block: int, op_id: str) -> ObjectRef:
+        page = self.pages[block]
+        if page.valid != self.full_mask:
+            raise ValueError("Cannot publish a partially written HiSparse source")
+        if page.owner is None:
+            return page.ref
+        with page.transfer.store.acquire_read(page.ref) as lease:
+            data = bytes(lease.view)
+        return self.public.store.put(op_id, data)
+
+    def clone(self, copies):
+        snapshots = []
+        for src, dst in copies:
+            self._check_page(dst)
+            snapshots.append((dst, self.pages[src]))
+        for _, page in snapshots:
+            page.users += 1
+        for dst, page in snapshots:
+            self._replace(dst, page)
+            self._drop(page)
+
+    @staticmethod
+    def _tensor_layout(tensor):
+        from hisparse_onload import RowLayout
+
+        if (
+            tensor.ndim != 3
+            or tensor.stride(2) != 1
+            or tensor.stride(1) != tensor.shape[2]
+        ):
+            raise ValueError("HiSparse requires contiguous token rows")
+        return RowLayout.linear(
+            tensor.shape[1],
+            tensor.shape[2] * tensor.element_size(),
+            tensor.stride(0) * tensor.element_size(),
+        )
+
+    @staticmethod
+    def _raw(tensor):
+        # Layers can be interleaved in one allocation. Preserve the view offset
+        # and physical page stride while exposing only this layer's byte span.
+        length = (tensor.shape[0] - 1) * tensor.stride(0) + tensor.shape[
+            1
+        ] * tensor.shape[2]
+        return torch.as_strided(tensor, (length,), (1,)).view(torch.uint8)
+
+    def gather(self, destination, pairs, stream=None, *, require_valid=True):
+        by_page = defaultdict(list)
+        destinations = {}
+        for src, dst in pairs:
+            if src < 0 or dst < 0:
+                continue
+            if dst >= destination.shape[0] * destination.shape[1]:
+                raise IndexError("HiSparse gather destination is out of range")
+            if dst in destinations:
+                if destinations[dst] != src:
+                    raise ValueError("Different HiSparse rows target the same hot slot")
+                continue
+            destinations[dst] = src
+            block, row = divmod(src, self.page_rows)
+            self._check_page(block)
+            if require_valid and not self.pages[block].valid & (1 << row):
+                raise ValueError("Decode requested an unwritten HiSparse row")
+            by_page[block].append((row, dst))
+        if not by_page:
+            return
+        layout = self._tensor_layout(destination)
+        raw = self._raw(destination)
+        for block, rows in by_page.items():
+            page = self.pages[block]
+            with self.guard:
+                page.transfer.gather(
+                    page.ref, raw, self.layout, layout, rows, stream=stream
+                )
+
+    def gather_mask(
+        self, destination, source_rows, destination_rows, mask, *, require_valid=False
+    ):
+        # The null block is deliberately present in vLLM's prefill plan.
+        selected = mask.bool() & (source_rows >= self.page_rows)
+        pairs = torch.stack((source_rows, destination_rows), dim=-1)[selected]
+        stream = (
+            torch.cuda.current_stream(destination.device)
+            if destination.is_cuda
+            else None
+        )
+        self.gather(destination, pairs.tolist(), stream, require_valid=require_valid)
+
+    @staticmethod
+    def compact_pairs(source_rows, destination_rows, counts):
+        columns = torch.arange(source_rows.shape[1], device=counts.device)
+        selected = (
+            (columns < counts[:, None]) & (source_rows >= 0) & (destination_rows >= 0)
+        )
+        return torch.stack((source_rows, destination_rows), dim=-1)[selected].tolist()
+
+    def gather_compact(self, destination, source_rows, destination_rows, counts):
+        self.gather(
+            destination, self.compact_pairs(source_rows, destination_rows, counts)
+        )

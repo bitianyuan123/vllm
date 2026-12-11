@@ -1108,7 +1108,11 @@ void hisparse_resolve_residency(
                   "hot-cache rows must be contiguous");
   const int64_t hot_block_size = hot_cache.size(1);
   const int64_t hot_rows = hot_cache.size(0) * hot_block_size;
-  const int64_t host_rows = check_2d_rows(host_cache, "host_cache", row_bytes);
+  // External stores supply only the logical shape to the resolver.
+  STD_TORCH_CHECK(host_cache.dim() == 2 &&
+                      host_cache.size(1) * host_cache.element_size() == row_bytes,
+                  "host_cache row width mismatch");
+  const int64_t host_rows = host_cache.size(0);
   const auto launch_rows = static_cast<int32_t>(num_rows);
   const auto top_k = static_cast<int32_t>(global_indices.size(1));
   const auto hot_size = static_cast<int32_t>(lru_slots.size(1));
