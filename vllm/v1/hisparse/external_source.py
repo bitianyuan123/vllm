@@ -254,7 +254,14 @@ class SourceLayer:
     def gather(self, destination, pairs, stream=None, *, require_valid=True):
         by_page = defaultdict(list)
         destinations = {}
-        for src, dst in pairs:
+        for pair in pairs:
+            if len(pair) == 2:
+                src, dst = pair
+                request_slot = None
+            else:
+                src, dst, request_slot = pair
+                if request_slot < 0:
+                    raise ValueError("HiSparse miss has no active request slot")
             if src < 0 or dst < 0:
                 continue
             if dst >= destination.shape[0] * destination.shape[1]:
@@ -268,16 +275,23 @@ class SourceLayer:
             self._check_page(block)
             if require_valid and not self.pages[block].valid & (1 << row):
                 raise ValueError("Decode requested an unwritten HiSparse row")
-            by_page[block].append((row, dst))
+            by_page[block, request_slot].append((row, dst))
         if not by_page:
             return
         layout = self._tensor_layout(destination)
         raw = self._raw(destination)
-        for block, rows in by_page.items():
+        for (block, request_slot), rows in by_page.items():
             page = self.pages[block]
+            routing = {} if request_slot is None else {"request_id": str(request_slot)}
             with self.guard:
                 page.transfer.gather(
-                    page.ref, raw, self.layout, layout, rows, stream=stream
+                    page.ref,
+                    raw,
+                    self.layout,
+                    layout,
+                    rows,
+                    stream=stream,
+                    **routing,
                 )
 
     def gather_mask(
@@ -294,12 +308,29 @@ class SourceLayer:
         self.gather(destination, pairs.tolist(), stream, require_valid=require_valid)
 
     @staticmethod
-    def compact_pairs(source_rows, destination_rows, counts):
+    def compact_pairs(
+        source_rows,
+        destination_rows,
+        counts,
+        *,
+        req_id_per_token=None,
+        state_indices=None,
+    ):
         columns = torch.arange(source_rows.shape[1], device=counts.device)
         selected = (
             (columns < counts[:, None]) & (source_rows >= 0) & (destination_rows >= 0)
         )
-        return torch.stack((source_rows, destination_rows), dim=-1)[selected].tolist()
+        if req_id_per_token is None:
+            pairs = torch.stack((source_rows, destination_rows), dim=-1)
+            return pairs[selected].tolist()
+        # Gather slot identity only for actual misses. Padding may lack a request.
+        row, col = selected.nonzero(as_tuple=True)
+        batch_rows = req_id_per_token.index_select(0, row).long()
+        slots = state_indices.index_select(0, batch_rows)
+        pairs = torch.stack(
+            (source_rows[row, col], destination_rows[row, col], slots), dim=-1
+        )
+        return pairs.tolist()
 
     def gather_compact(self, destination, source_rows, destination_rows, counts):
         self.gather(

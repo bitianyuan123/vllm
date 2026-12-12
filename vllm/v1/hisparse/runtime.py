@@ -1002,7 +1002,7 @@ class HiSparseRuntime:
             num_valid_rows,
         )
 
-    def _swap_rows(self, shared_rows: slice) -> None:
+    def _swap_rows(self, shared_rows: slice, req_id_per_token: torch.Tensor) -> None:
         hot = self.hot
         shared = self.index_group.shared_topk
         if self.external_source is not None:
@@ -1014,6 +1014,14 @@ class HiSparseRuntime:
                         shared.swap_host_physical_rows[shared_rows],
                         shared.swap_device_physical_rows[shared_rows],
                         shared.swap_counts[shared_rows],
+                        req_id_per_token=(
+                            req_id_per_token
+                            if getattr(
+                                self.external_source.public, "request_affinity", False
+                            )
+                            else None
+                        ),
+                        state_indices=self.request_state_indices,
                     )
                 self.external_source.gather(hot.cache, plans[key])
             except Exception:
@@ -1066,18 +1074,20 @@ class HiSparseRuntime:
             if device_handle.prefetch_decode_group:
                 runtimes.extend(group.followers)
             for runtime in runtimes:
-                runtime._swap_rows(shared_rows)
+                runtime._swap_rows(shared_rows, req_id_per_token)
                 if runtime._layer_ready_event is None:
                     runtime._layer_ready_event = torch.Event()
                 runtime._layer_ready_event.record(group.copy_stream)
                 runtime._swap_staged = True
 
-    def _stage_this_layer(self, shared_rows: slice) -> None:
+    def _stage_this_layer(
+        self, shared_rows: slice, req_id_per_token: torch.Tensor
+    ) -> None:
         group = self.index_group
         compute_stream = torch.accelerator.current_stream()
         group.copy_stream.wait_stream(compute_stream)
         with group.copy_stream:
-            self._swap_rows(shared_rows)
+            self._swap_rows(shared_rows, req_id_per_token)
             if self._layer_ready_event is None:
                 self._layer_ready_event = torch.Event()
             self._layer_ready_event.record(group.copy_stream)
@@ -1125,7 +1135,7 @@ class HiSparseRuntime:
             )
 
         if not self._swap_staged:
-            self._stage_this_layer(shared_rows)
+            self._stage_this_layer(shared_rows, req_id_per_token)
         self.wait_for_staged_swap()
 
         physical_topk_indices = group.shared_topk.physical_topk_indices[shared_rows]

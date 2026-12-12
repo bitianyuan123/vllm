@@ -415,7 +415,9 @@ class PrefixWorker:
                                 ref = shards[f"index/{name}/{i}"]
                                 if size != ref.size:
                                     raise ValueError("HiSparse indexer size mismatch")
-                                self.transfer.gather(ref, raw, packed, physical, pairs)
+                                self.transfer.gather(
+                                    ref, raw, packed, physical, pairs, request_id=req_id
+                                )
                         self._bind_sources(page, binding)
                         self.verified_pages[req_id] = position + 1
                     finally:

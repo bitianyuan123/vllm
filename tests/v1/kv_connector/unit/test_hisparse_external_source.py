@@ -8,7 +8,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
 import torch
@@ -171,6 +172,102 @@ class TestExternalSource(unittest.TestCase):
             torch.testing.assert_close(
                 raw.view(torch.uint8).view(-1, 16)[slots[0].long()], expected
             )
+
+    def test_runtime_routes_sparse_misses_by_stable_request_slot(self):
+        try:
+            from vllm.v1.hisparse.runtime import HiSparseRuntime, _SharedTopKState
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"vLLM runtime dependency unavailable: {exc.name}")
+
+        def ids(values):
+            return torch.tensor(values, dtype=torch.int32)
+
+        self.transfer.request_affinity = True
+        source = self.layer()
+        data = torch.arange(4 * 4 * 16).to(torch.uint8).view(4, 4, 16)
+        source.mirror(data, [(0, 4, 4)])
+        target = torch.full_like(data, 255)
+        shared = _SharedTopKState(torch.device("cpu"), 4, 1)
+        runtime = HiSparseRuntime.__new__(HiSparseRuntime)
+        runtime.hot = SimpleNamespace(
+            cache=target, block_size=4, attention_block_stride=64
+        )
+        runtime._host_cache = torch.empty_like(data, device="meta")
+        runtime.index_group = SimpleNamespace(
+            leader=runtime,
+            shared_topk=shared,
+            external_plans={},
+            followers=[],
+            device_global_indices=ids([0]),
+            logical_topk_ready=None,
+            lru_slots=ids([0]),
+            swap_stats=ids([0, 0]),
+            copy_stream=MagicMock(),
+        )
+        runtime.hot_block_table = ids([[0]])
+        runtime.hot_buffer_stride = runtime.max_union_rows = 4
+        runtime.external_source = source
+        runtime.is_group_leader = True
+        runtime._swap_staged = False
+        runtime._layer_ready_event = Mock()
+
+        def native_resolve(*args):
+            shared.swap_host_physical_rows.copy_(ids([[4], [5], [6], [7]]))
+            shared.swap_device_physical_rows.copy_(ids([[0], [1], [2], [3]]))
+            shared.physical_topk_indices.copy_(ids([[0], [1], [2], [-1]]))
+            shared.swap_counts.copy_(ids([1, 1, 1, 0]))
+
+        runtime.cache_ops = SimpleNamespace(hisparse_resolve_residency=native_resolve)
+        transfer = source.pages[1].transfer
+        with (
+            patch.object(torch.accelerator, "current_stream", return_value=Mock()),
+            patch.object(transfer, "gather", wraps=transfer.gather) as gather,
+        ):
+
+            def resolve(state_indices, req_ids):
+                runtime.begin_forward()
+                runtime.request_state_indices = ids(state_indices)
+                return runtime.resolve_residency(
+                    device_handle=SimpleNamespace(
+                        block_table=None, view=None, prefetch_decode_group=False
+                    ),
+                    req_id_per_token=ids(req_ids),
+                    block_table=ids([[1], [1]]),
+                    logical_topk_indices=ids([[0], [1], [2], [-1]]),
+                    block_size=4,
+                    num_valid_rows=ids([3]),
+                )
+
+            for state, reqs in (([7, 31], [1, 0, 1, -1]), ([31, 7], [0, 1, 0, -1])):
+                gather.reset_mock()
+                slots = resolve(state, reqs)
+                self.assertEqual(slots.flatten().tolist(), [0, 1, 2, -1])
+                self.assertEqual(
+                    [
+                        (c.kwargs["request_id"], c.args[4])
+                        for c in gather.call_args_list
+                    ],
+                    [("31", [(0, 0), (2, 2)]), ("7", [(1, 1)])],
+                )
+                torch.testing.assert_close(target[0, :3], data[0, :3])
+                self.assertTrue((target[0, 3] == 255).all())
+
+            gather.reset_mock()
+            with self.assertRaisesRegex(ValueError, "active request slot"):
+                resolve([-1, 7], [0, 1, 0, -1])
+            gather.assert_not_called()
+            self.assertEqual(runtime.index_group.device_global_indices.tolist(), [-1])
+
+    def test_malformed_gather_plan_rejected_before_first_copy(self):
+        source = self.layer()
+        data = torch.zeros((4, 4, 16), dtype=torch.uint8)
+        source.mirror(data, [(0, 4, 4)])
+        for malformed in ((4,), (4, 3, 1, 7)):
+            with self.subTest(malformed=malformed):
+                target = torch.ones_like(data)
+                with self.assertRaises(ValueError):
+                    source.gather(target, [(4, 2), malformed])
+                self.assertTrue((target == 1).all())
 
     def test_conflicting_destinations_fail_before_first_copy(self):
         source = self.layer()
