@@ -273,12 +273,15 @@ class SourceLayer:
             return
         layout = self._tensor_layout(destination)
         raw = self._raw(destination)
+        from hisparse_onload.batch_groups import gather_scoped
+
+        reads = []
         for block, rows in by_page.items():
             page = self.pages[block]
-            with self.guard:
-                page.transfer.gather(
-                    page.ref, raw, self.layout, layout, rows, stream=stream
-                )
+            item = (page.ref, raw, self.layout, layout, rows)
+            reads.append((page.transfer, None, item))
+        with self.guard:
+            gather_scoped(reads, stream=stream)
 
     def gather_mask(
         self, destination, source_rows, destination_rows, mask, *, require_valid=False

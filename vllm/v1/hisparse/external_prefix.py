@@ -407,6 +407,7 @@ class PrefixWorker:
                                 )
                             self.verified_pages[req_id] = position + 1
                             continue
+                        index_reads = []
                         for name in self.layout.indexers:
                             for i, block in enumerate(page.index_blocks):
                                 raw, physical, packed, pairs, size = self._index(
@@ -415,12 +416,18 @@ class PrefixWorker:
                                 ref = shards[f"index/{name}/{i}"]
                                 if size != ref.size:
                                     raise ValueError("HiSparse indexer size mismatch")
-                                self.transfer.gather(ref, raw, packed, physical, pairs)
+                                index_reads.append((ref, raw, packed, physical, pairs))
+                        self.transfer.gather_batch(index_reads)
                         self._bind_sources(page, binding)
                         self.verified_pages[req_id] = position + 1
                     finally:
                         binding.drop()
-            except (KeyError, ValueError):
+            except (BufferError, KeyError, ValueError) as exc:
+                if (
+                    isinstance(exc, BufferError)
+                    and getattr(exc, "window_reservation_failed", False) is not True
+                ):
+                    raise
                 self.verified_pages[req_id] = None
                 self.failed.add(req_id)
             self.finished.add(req_id)
