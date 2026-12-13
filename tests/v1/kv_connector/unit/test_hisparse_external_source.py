@@ -53,6 +53,28 @@ class TestExternalSource(unittest.TestCase):
         self.addCleanup(source.close)
         return source
 
+    def test_decode_batches_adjacent_public_page_reads(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.testing import NativeKVFixture, fixture_store
+
+        client = NativeKVFixture()
+        transfer = PageTransfer(fixture_store(256, client=client))
+        source = self.layer(transfer)
+        for block in (1, 2):
+            ref = transfer.store.put(str(block), bytes([block]) * 64)
+            source.bind_public(block, ref, Mock())
+        dst = torch.full((1, 4, 16), 255, dtype=torch.uint8)
+        with (
+            patch.dict(os.environ, {"HISPARSE_BATCH_ACQUIRE": "1"}),
+            patch.object(
+                client, "get_read_only_buffers", wraps=client.get_read_only_buffers
+            ) as get,
+        ):
+            source.gather(dst, [(4, 2), (9, 0)])
+        self.assertEqual([len(call.args[0]) for call in get.call_args_list], [2])
+        self.assertEqual(dst[0, :, 0].tolist(), [2, 255, 1, 255])
+        self.assertEqual(transfer.store.window_used, 0)
+
     def test_cross_worker_prefix_indexer_and_sparse_decode(self):
         source = self.layer()
         # Device layers share backing. The 16 padding bytes per page must survive.
@@ -486,6 +508,63 @@ class TestExternalSource(unittest.TestCase):
             raise DrainError("injected completion timeout")
         with self.assertRaisesRegex(RuntimeError, "restart"):
             guard.check()
+
+    def test_recoverable_prefix_read_error_affects_only_the_failed_request(self):
+        from hisparse_onload import DrainError, PageTransfer
+        from hisparse_onload.testing import fixture_store
+
+        transfer = PageTransfer(fixture_store(256))
+        layer = self.layer(transfer)
+        layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("index",)), "test")
+        index = torch.full((4, 16), 255, dtype=torch.uint8)
+        worker = PrefixWorker(layout, transfer, {"kv": layer}, {"index": index}, 4)
+        key = "shared"
+        shards = {
+            "source/kv/0": transfer.store.put("source", bytes(64)),
+            "index/index/0": transfer.store.put("index", bytes(range(16))),
+        }
+        transfer.store.publish_manifest(key, shards, op_id="publish")
+        requests = {
+            req: (PrefixPage(key, (block,), (block,), req, 0),)
+            for req, block in (("failed", 1), ("healthy", 2))
+        }
+        gather = transfer.gather_batch
+
+        def exhaust_window_then_recover(items, **kwargs):
+            if not calls:
+                calls.append(1)
+                held = transfer.store.begin_write("busy", transfer.store.window_bytes)
+                try:
+                    return gather(items, **kwargs)
+                finally:
+                    transfer.store.abort(held)
+            return gather(items, **kwargs)
+
+        calls = []
+        with patch.object(transfer, "gather_batch", exhaust_window_then_recover):
+            worker.load(requests)
+        self.assertEqual(worker.drain(), ({"failed", "healthy"}, {"failed"}))
+        self.assertEqual(set(layer.pages), {2})
+        self.assertEqual(index[2].tolist(), list(range(16)))
+        self.assertEqual(transfer.store.window_used, 0)
+
+        from hisparse_onload import DrainedWriteError
+
+        fresh = {"next": (PrefixPage(key, (1,), (1,), "next", 0),)}
+        with patch.object(transfer, "gather_batch", side_effect=DrainedWriteError()):
+            worker.load(fresh)
+        self.assertEqual(worker.drain(), ({"next"}, {"next"}))
+        self.assertEqual(set(layer.pages), {2})
+
+        for exc in (DrainError(), PermissionError(), BufferError()):
+            fresh = {"unexpected": (PrefixPage(key, (3,), (3,), "unexpected", 0),)}
+            with (
+                self.subTest(type(exc).__name__),
+                patch.object(transfer, "gather_batch", side_effect=exc),
+                self.assertRaises(type(exc)),
+            ):
+                worker.load(fresh)
+            self.assertEqual(worker.drain(), (set(), set()))
 
     def test_missing_indexer_is_a_failed_receive(self):
         layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("index",)), "test-model-v1")

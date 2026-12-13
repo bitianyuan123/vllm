@@ -280,19 +280,21 @@ class SourceLayer:
             return
         layout = self._tensor_layout(destination)
         raw = self._raw(destination)
+        from hisparse_onload.batch_groups import gather_scoped
+
+        reads = []
         for (block, request_slot), rows in by_page.items():
             page = self.pages[block]
-            routing = {} if request_slot is None else {"request_id": str(request_slot)}
-            with self.guard:
-                page.transfer.gather(
-                    page.ref,
-                    raw,
-                    self.layout,
-                    layout,
-                    rows,
-                    stream=stream,
-                    **routing,
+            item = (page.ref, raw, self.layout, layout, rows)
+            reads.append(
+                (
+                    page.transfer,
+                    str(request_slot) if request_slot is not None else None,
+                    item,
                 )
+            )
+        with self.guard:
+            gather_scoped(reads, stream=stream)
 
     def gather_mask(
         self, destination, source_rows, destination_rows, mask, *, require_valid=False
