@@ -287,7 +287,9 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
 
                 share_prefixes = vllm_config.cache_config.enable_prefix_caching
                 self.connector_scheduler.external = PrefixScheduler(
-                    open_store(config, require_prefix_candidate=share_prefixes),
+                    open_store(
+                        config, require_prefix_candidate=share_prefixes, host_only=True
+                    ),
                     PrefixLayout.from_config(vllm_config, kv_cache_config),
                     enabled=share_prefixes,
                 )

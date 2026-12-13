@@ -3,6 +3,7 @@
 import ctypes
 import json
 import os
+import sys
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -119,6 +120,64 @@ def test_external_prefix_rejects_lazy_mirror_on_startup(tmp_path):
                 },
             },
         )
+
+
+def test_scheduler_resolves_pages_without_loading_worker_rh2d_provider(
+    tmp_path, monkeypatch
+):
+    from transformers import DeepseekV3Config
+
+    from tests.v1.core.test_prefix_caching import make_hisparse_kv_cache_config
+    from tests.v1.kv_connector.unit.utils import create_vllm_config
+    from vllm.platforms import current_platform
+    from vllm.v1.hisparse.external_source import source_store_config
+
+    testing = pytest.importorskip("hisparse_onload.testing")
+    client = testing.NativeKVFixture()
+    monkeypatch.setattr(client, "init", lambda: None, raising=False)
+    monkeypatch.setitem(sys.modules, "yr.datasystem.hisparse", testing.load_test_sdk())
+    monkeypatch.setitem(
+        sys.modules,
+        "yr.datasystem.kv_client",
+        SimpleNamespace(KVClient=lambda **kwargs: client),
+    )
+    monkeypatch.setattr(current_platform, "support_hybrid_kv_cache", lambda: True)
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    model = DeepseekV3Config(
+        num_hidden_layers=2, hidden_size=256, num_attention_heads=8
+    )
+    model.architectures = ["DeepseekV3ForCausalLM"]
+    model.index_topk = 128
+    model.save_pretrained(tmp_path)
+    source = {
+        "local": {"host": "reader.test", "port": 1001},
+        "namespace": "scheduler",
+        "window_bytes": 256,
+        "rh2d_mode": "required",
+        "rh2d_provider": "not-installed",
+    }
+    config = create_vllm_config(
+        model=str(tmp_path),
+        kv_connector="HiSparseConnector",
+        max_model_len=128,
+        kv_connector_extra_config={"host_pool_gib": 1, "hisparse_source_store": source},
+    )
+    config.model_config.enforce_eager = True
+    connector = HiSparseConnector(
+        config, KVConnectorRole.SCHEDULER, make_hisparse_kv_cache_config(4, 8)
+    )
+    scheduler = connector.connector_scheduler.external
+    ref = scheduler.store.put("kv", b"page")
+    scheduler.store.publish_manifest(
+        "prefix", dict.fromkeys(scheduler.layout.shards, ref), op_id="publish"
+    )
+    assert scheduler.matched_pages(["prefix", "missing"]) == 1
+    assert scheduler.store.rh2d_mode == "staged"
+    assert source_store_config(config)["rh2d_mode"] == "required"
 
 
 def test_last_single_token_prefill_chunk_schedules_only_a_complete_prefix():

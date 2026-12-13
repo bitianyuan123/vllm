@@ -90,6 +90,13 @@ alongside `host_pool_gib`. The latter sets logical history capacity.
 `window_bytes` bounds active SDK read/write leases on the host and must fit
 the largest required page.
 
+Set `rh2d_mode` in the same source configuration to choose the worker's read
+path. The default `staged` gathers from a host lease. With `required`, the
+worker needs a verified device-read provider for its CUDA allocations and fails
+if it cannot deliver the selected rows directly. The scheduler opens a
+host-only session for prefix directory lookups. Both modes use the same
+publication and writeback APIs.
+
 Use a single CUDA rank with eager execution, single-token decode and
 `HiSparseConnector` as the sole connector. Install `hisparse-onload` and a
 Yuanrong DataSystem SDK that supplies `HiSparseStore.prefix_candidate` on
