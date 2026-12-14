@@ -75,6 +75,24 @@ class TestExternalSource(unittest.TestCase):
         self.assertEqual(dst[0, :, 0].tolist(), [2, 255, 1, 255])
         self.assertEqual(transfer.store.window_used, 0)
 
+    def test_resident_private_cache_survives_reread_and_retires_with_page(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.host_cache import HostPageCache
+
+        cache = HostPageCache(64, pin_memory=False)
+        self.addCleanup(cache.close)
+        transfer = PageTransfer(self.connect(), host_cache=cache, admission_hits=1, profile=True)
+        source = self.layer(transfer)
+        rows = torch.arange(128, dtype=torch.uint8).view(2, 4, 16)
+        source.mirror(rows, [(4, 4, 4)])
+        dst = torch.zeros_like(rows)
+        for target in (0, 1):
+            source.gather(dst, [(6, target)])
+            self.assertTrue(torch.equal(dst[0, target], rows[1, 2]))
+        self.assertEqual(transfer.stats()["read_host_cache_pages"], 1)
+        source.release(1)
+        self.assertEqual(cache.stats()["resident_bytes"], 0)
+
     def test_cross_worker_prefix_indexer_and_sparse_decode(self):
         source = self.layer()
         # Device layers share backing. The 16 padding bytes per page must survive.

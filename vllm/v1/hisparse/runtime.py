@@ -310,7 +310,12 @@ def get_hisparse_host_pool(
 
 
 def drop_hisparse_host_pool(vllm_config: VllmConfig) -> None:
-    _host_pools.pop(vllm_config.instance_id, None)
+    pool = _host_pools.get(vllm_config.instance_id)
+    if pool is not None:
+        cache = getattr(pool.external_transfer, "host_cache", None)
+        if cache is not None:
+            cache.close()
+        del _host_pools[vllm_config.instance_id]
 
 
 def use_shared_hisparse_host_pool(vllm_config: VllmConfig) -> bool:

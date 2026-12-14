@@ -168,6 +168,8 @@ class SourceLayer:
         while self.retired:
             page = self.retired[-1]
             if page.owner is not None:
+                if getattr(page.transfer, "host_cache", None) is not None:
+                    page.transfer.discard_host_cache()
                 page.owner.close()
             else:
                 page.binding.drop()
