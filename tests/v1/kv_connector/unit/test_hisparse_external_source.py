@@ -53,6 +53,49 @@ class TestExternalSource(unittest.TestCase):
         self.addCleanup(source.close)
         return source
 
+    def test_mirror_pipeline_preserves_shared_cow_and_failed_group(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.testing import fixture_store
+        from hisparse_onload.write_pipeline import WritePipeline
+
+        transfer = PageTransfer(fixture_store(4096), profile=True)
+        source = self.layer(transfer)
+        pipeline = WritePipeline(2)
+        source.guard.writes = pipeline
+        self.addCleanup(pipeline.close)
+        original = torch.arange(128, dtype=torch.uint8).reshape(2, 4, 16)
+        source.mirror(original, [(0, 4, 8)])
+        source.clone([(1, 3)])
+        first, second = source.pages[1], source.pages[2]
+        self.assertEqual(first.users, 2)
+        updated = torch.full_like(original, 77)
+        runs = [(0, 5, 1), (4, 8, 1)]
+        finish = PageTransfer._finish_write
+
+        def fail_one(writer, op_id, write, done, *args):
+            if op_id.endswith("-3"):
+                done.wait()
+                writer.store.abort(write)
+                raise RuntimeError("injected mirror failure")
+            return finish(writer, op_id, write, done, *args)
+
+        with patch.object(PageTransfer, "_finish_write", fail_one):
+            with self.assertRaisesRegex(RuntimeError, "injected mirror failure"):
+                source.mirror(updated, runs)
+        self.assertIs(source.pages[1], first)
+        self.assertIs(source.pages[2], second)
+        self.assertEqual((first.users, second.users), (2, 1))
+        self.assertEqual(transfer.store.window_used, 0)
+
+        source.mirror(updated, runs)
+        self.assertEqual((first.users, second.users), (1, 0))
+        self.assertIs(source.pages[3], first)
+        dst = torch.zeros_like(original)
+        source.gather(dst, [(4, 0), (5, 1), (8, 2), (13, 3)])
+        self.assertEqual(dst[0, :, 0].tolist(), [0, 77, 77, 16])
+        self.assertEqual(transfer.stats()["write_pipeline_peak"], 2)
+        self.assertEqual(transfer.store.window_used, 0)
+
     def test_decode_batches_adjacent_public_page_reads(self):
         from hisparse_onload import PageTransfer
         from hisparse_onload.testing import NativeKVFixture, fixture_store

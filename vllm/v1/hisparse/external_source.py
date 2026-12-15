@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import cached_property
 from itertools import count
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -54,6 +55,12 @@ def source_store_config(vllm_config: VllmConfig) -> dict[str, Any] | None:
 class TransferGuard:
     def __init__(self):
         self.error = None
+
+    @cached_property
+    def writes(self):
+        from hisparse_onload.write_pipeline import WritePipeline
+
+        return WritePipeline()
 
     def check(self):
         if self.error is not None:
@@ -129,40 +136,71 @@ class SourceLayer:
                         "Different resident rows target the same source slot"
                     )
         layout = self._tensor_layout(source)
-        raw = self._raw(source)
-        for block, rows in changes.items():
-            self._write(block, rows, raw, layout, stream)
+        if changes:
+            self._write(changes, self._raw(source), layout, stream)
 
-    def _write(self, block, rows, raw, layout, stream):
+    def _write(self, changes, raw, layout, stream):
         from hisparse_onload import DrainError
 
-        base = self.pages.get(block) if len(rows) < self.page_rows else None
-        owner = self.public.store.private_request()
-        transfer = self.public.for_store(owner.store)
-        pairs = [(src, dst) for dst, src in rows.items()]
-        op_id = f"{self.writer_id}-{next(self.sequence)}"
-        try:
-            with self.guard:
-                ref = transfer.write(
-                    op_id,
-                    raw,
-                    layout,
-                    self.layout,
-                    pairs,
-                    self.page_bytes,
+        pending = {}
+
+        def entries():
+            for block, rows in changes.items():
+                base = self.pages.get(block) if len(rows) < self.page_rows else None
+                valid = base.valid if base else 0
+                for row in rows:
+                    valid |= 1 << row
+                owner = self.public.store.private_request()
+                try:
+                    writer = self.public.for_store(owner.store)
+                except BaseException:
+                    owner.close()
+                    raise
+                pending[block] = writer, valid, owner
+                pairs = [(src, dst) for dst, src in rows.items()]
+                op_id = f"{self.writer_id}-{next(self.sequence)}"
+                args = (op_id, raw, layout, self.layout, pairs, self.page_bytes)
+                options = dict(
                     stream=stream,
                     base_ref=base.ref if base else None,
                     base_store=base.transfer.store if base else None,
                 )
+                yield block, writer, args, options
+
+        try:
+            with self.guard:
+                if len(changes) == 1 or not self.guard.writes.depth:
+                    for block, writer, args, options in entries():
+                        ref = writer.write(*args, **options)
+                        _, valid, owner = pending.pop(block)
+                        self._replace(block, Page(ref, writer, valid, owner=owner))
+                    return
+                refs = self.guard.writes.write_entries(
+                    self.public, entries(), self.page_bytes
+                )
         except DrainError:
+            self.guard.undrained = pending
             raise
-        except Exception:
-            owner.close()
+        except BaseException:
+            from contextlib import ExitStack
+
+            with ExitStack() as cleanup:
+                for _, _, owner in pending.values():
+                    cleanup.callback(owner.close)
             raise
-        valid = base.valid if base else 0
-        for row in rows:
-            valid |= 1 << row
-        self._replace(block, Page(ref, transfer, valid, owner=owner))
+
+        # Publish the new pages together before retiring any shared CoW bases.
+        previous = []
+        for block, (writer, valid, owner) in pending.items():
+            if block in self.pages:
+                previous.append(self.pages[block])
+            self.pages[block] = Page(refs[block], writer, valid, owner=owner, users=1)
+        for page in previous:
+            page.users -= 1
+            if page.users == 0:
+                self.retired.append(page)
+        if previous:
+            self.retry_releases()
 
     def retry_releases(self):
         while self.retired:
