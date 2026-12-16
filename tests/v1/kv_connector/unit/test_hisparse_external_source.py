@@ -7,7 +7,7 @@ import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
@@ -153,6 +153,135 @@ class TestExternalSource(unittest.TestCase):
         source.mirror(device, [(2, 5, 1)])
         source.gather(restored, [(5, 1)])
         self.assertTrue(torch.equal(restored[0, 1], device[0, 2]))
+
+    @patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="128", HISPARSE_ASYNC_SEAL_DEPTH="2")
+    def test_pending_seal_is_readable_by_clone_and_drained_before_publication(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.private_tail import PrivateTail
+        from hisparse_onload.testing import fixture_store
+
+        tx = PageTransfer(fixture_store(1024), profile=True)
+        source = self.layer(tx)
+        rows = torch.arange(128, dtype=torch.uint8).reshape(2, 4, 16)
+        source.mirror(rows, [(0, 4, 3)])
+        private = type(source.pages[1].transfer.store)
+        commit = private.commit
+        started, allow = Event(), Event()
+
+        def delayed(store, lease):
+            started.set()
+            if not allow.wait(5):
+                raise TimeoutError("seal not released")
+            return commit(store, lease)
+
+        with patch.object(private, "commit", delayed):
+            try:
+                source.mirror(rows, [(3, 7, 1)])
+                self.assertTrue(started.wait(5))
+                self.assertTrue(source.pages[1].ref.complete)
+                source.clone([(1, 2)])
+                restored = torch.zeros_like(rows)
+                source.gather(restored, [(4, 0), (11, 3)])
+                torch.testing.assert_close(restored[0, [0, 3]], rows[0, [0, 3]])
+                self.assertEqual(source.pages[1].users, 2)
+            finally:
+                allow.set()
+            public = source.share(2, "after-seal")
+        self.assertNotIsInstance(source.pages[1].ref, PrivateTail)
+        self.assertIs(source.pages[1], source.pages[2])
+        with tx.store.acquire_read(public) as read:
+            self.assertEqual(bytes(read.view), bytes(range(64)))
+        self.assertEqual(tx.stats()["seal_confirmed"], 1)
+        self.assertEqual(tx.tail_pool.used, 0)
+        self.assertEqual(tx.store.window_used, 0)
+
+    @patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="128", HISPARSE_ASYNC_SEAL_DEPTH="2")
+    def test_shared_or_overwritten_tail_cannot_defer(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.private_tail import PrivateTail
+        from hisparse_onload.testing import fixture_store
+
+        tx = PageTransfer(fixture_store(1024), profile=True)
+        source = self.layer(tx)
+        rows = torch.arange(128, dtype=torch.uint8).reshape(2, 4, 16)
+        source.mirror(rows, [(0, 4, 3)])
+        source.clone([(1, 2)])
+        source.mirror(rows, [(3, 7, 1)])
+        self.assertNotIsInstance(source.pages[1].ref, PrivateTail)
+        self.assertIsInstance(source.pages[2].ref, PrivateTail)
+        source.mirror(rows, [(4, 10, 2)])
+        self.assertNotIsInstance(source.pages[2].ref, PrivateTail)
+        self.assertEqual(tx.stats().get("seal_submitted", 0), 0)
+        restored = torch.zeros_like(rows)
+        source.gather(restored, [(6, 0), (10, 1), (11, 2)])
+        self.assertEqual(restored[0, :3, 0].tolist(), [32, 64, 80])
+
+    @patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="128", HISPARSE_ASYNC_SEAL_DEPTH="2")
+    def test_last_user_release_drains_pending_seal_and_reclaims_committed_page(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.testing import fixture_store
+
+        tx = PageTransfer(fixture_store(1024), profile=True)
+        source = self.layer(tx)
+        rows = torch.arange(128, dtype=torch.uint8).reshape(2, 4, 16)
+        source.mirror(rows, [(0, 4, 3)])
+        source.mirror(rows, [(3, 7, 1)])
+        page = source.pages[1]
+        self.assertTrue(page.ref.complete)
+        source.clone([(1, 2)])
+        source.release(1)
+        self.assertEqual((page.users, page.ref.complete), (1, True))
+        source.release(2)
+        self.assertEqual(page.users, 0)
+        self.assertEqual(tx.stats()["seal_confirmed"], 1)
+        self.assertFalse(source.guard.writes.seals.jobs)
+        self.assertEqual((tx.tail_pool.used, tx.store.window_used), (0, 0))
+        with self.assertRaises((KeyError, ValueError, RuntimeError)):
+            page.owner.store.acquire_read(page.ref)
+
+    @patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="128", HISPARSE_ASYNC_SEAL_DEPTH="2")
+    def test_failed_seal_rejects_reads_and_sharing_but_releases_owners(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.testing import fixture_store
+
+        tx = PageTransfer(fixture_store(1024), profile=True)
+        source = SourceLayer(tx, page_rows=4, row_bytes=16, num_pages=16)
+        rows = torch.arange(128, dtype=torch.uint8).reshape(2, 4, 16)
+        source.mirror(rows, [(0, 4, 3)])
+        private = type(source.pages[1].transfer.store)
+        with patch.object(private, "commit", side_effect=OSError("offline")):
+            source.mirror(rows, [(3, 7, 1)])
+            with self.assertRaisesRegex(RuntimeError, "seal failed"):
+                source.share(1, "not-published")
+        with self.assertRaisesRegex(RuntimeError, "seal failed"):
+            source.gather(rows, [(4, 0)])
+        with self.assertRaisesRegex(RuntimeError, "seal failed"):
+            source.close()
+        self.assertFalse(source.pages or source.retired)
+        self.assertIsNone(source.guard.writes.seals.executor)
+        self.assertEqual(tx.store.window_used, 0)
+        self.assertIsNone(tx.store.query_commit("not-published"))
+
+    def test_seal_failure_does_not_skip_sibling_layer_shutdown(self):
+        try:
+            from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"vLLM worker dependency unavailable: {exc.name}")
+
+        first, second = Mock(), Mock()
+        first.close.side_effect = RuntimeError("seal failed")
+        engine = SimpleNamespace(
+            _initialized=True,
+            _slot_mapping_staging=None,
+            dma_stream=None,
+            pinned_host_pools=(),
+            shared_host_region=None,
+            external_sources=(first, second),
+        )
+        with patch.object(worker, "release_pinned_state"):
+            with self.assertRaisesRegex(RuntimeError, "seal failed"):
+                worker.HiSparseConnectorWorker.shutdown(engine)
+        second.close.assert_called_once()
 
     def test_decode_batches_adjacent_public_page_reads(self):
         from hisparse_onload import PageTransfer

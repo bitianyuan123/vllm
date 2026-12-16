@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
@@ -1098,8 +1099,9 @@ class HiSparseConnectorWorker:
             self.pinned_host_pools,
             self.shared_host_region,
         )
-        for source in self.external_sources:
-            source.close()
+        with ExitStack() as cleanup:
+            for source in reversed(self.external_sources):
+                cleanup.callback(source.close)
         for cache in self.cache_handles:
             cache.unbind_cache()
         drop_hisparse_host_pool(self.vllm_config)

@@ -69,6 +69,11 @@ class TransferGuard:
                 "HiSparse worker requires restart after failed DMA drain"
             ) from self.error
 
+    def poll_seals(self, *, drain=False):
+        pipeline = vars(self).get("writes")
+        if pipeline is not None and pipeline.seals.depth:
+            pipeline.seals.poll(drain=drain)
+
     def __enter__(self):
         self.check()
 
@@ -122,6 +127,7 @@ class SourceLayer:
             raise IndexError(f"HiSparse source block {block} is out of range")
 
     def mirror(self, source, runs, stream=None):
+        self.guard.poll_seals()
         changes = defaultdict(dict)
         for src, dst, count_rows in runs:
             if (
@@ -154,13 +160,18 @@ class SourceLayer:
                 for row in rows:
                     written |= 1 << row
                 valid = written | (base.valid if base else 0)
-                if (
+                append_only = (
                     base is not None
                     and base.users == 1
                     and isinstance(base.ref, PrivateTail)
                     and not base.valid & written
-                    and valid != self.full_mask
-                ):
+                )
+                defer = (
+                    append_only
+                    and valid == self.full_mask
+                    and self.guard.writes.seals.accepts(base.ref)
+                )
+                if append_only and valid != self.full_mask:
                     writer, owner = base.transfer, None
                 else:
                     owner = self.public.store.private_request()
@@ -169,16 +180,18 @@ class SourceLayer:
                     except BaseException:
                         owner.close()
                         raise
-                pending[block] = writer, valid, owner
                 pairs = [(src, dst) for dst, src in rows.items()]
                 op_id = f"{self.writer_id}-{next(self.sequence)}"
+                pending[block] = writer, valid, owner, op_id if defer else None
                 args = (op_id, raw, layout, self.layout, pairs, self.page_bytes)
                 options = dict(
                     stream=stream,
                     base_ref=base.ref if base else None,
                     base_store=base.transfer.store if base else None,
                 )
-                if valid != self.full_mask and getattr(writer, "tail_pool", None):
+                if defer:
+                    options.update(tail_valid=valid, tail_exclusive=True, defer_seal=True)
+                elif valid != self.full_mask and getattr(writer, "tail_pool", None):
                     options.update(
                         tail_valid=valid, tail_exclusive=base is not None and base.users == 1
                     )
@@ -200,32 +213,39 @@ class SourceLayer:
             from contextlib import ExitStack
 
             with ExitStack() as cleanup:
-                for _, _, owner in pending.values():
+                for _, _, owner, _ in pending.values():
                     if owner is not None:
                         cleanup.callback(owner.close)
             raise
 
         # Publish the new pages together before retiring any shared CoW bases.
-        previous = []
-        for block, (writer, valid, owner) in pending.items():
+        previous, completed = [], []
+        for block, (writer, valid, owner, seal_id) in pending.items():
             if owner is None:
                 page = self.pages[block]
                 page.ref, page.valid = refs[block], valid
                 continue
             if block in self.pages:
                 previous.append(self.pages[block])
-            self.pages[block] = Page(refs[block], writer, valid, owner=owner, users=1)
+            page = Page(refs[block], writer, valid, owner=owner, users=1)
+            self.pages[block] = page
+            if seal_id is not None:
+                completed.append((page, seal_id))
         for page in previous:
-            page.users -= 1
-            if page.users == 0:
-                self.retired.append(page)
+            self._retire(page)
+        for page, op_id in completed:
+            self.guard.writes.seals.submit(
+                page.ref, op_id, lambda ref, page=page: setattr(page, "ref", ref)
+            )
         if previous:
             self.retry_releases()
 
-    def retry_releases(self):
+    def retry_releases(self, *, drained=False):
         while self.retired:
             page = self.retired[-1]
             if page.owner is not None:
+                if not drained and getattr(page.ref, "complete", False):
+                    self.guard.poll_seals(drain=True)
                 if getattr(page.transfer, "host_cache", None) is not None:
                     page.transfer.discard_host_cache()
                 page.owner.close()
@@ -233,10 +253,14 @@ class SourceLayer:
                 page.binding.drop()
             self.retired.pop()
 
-    def _drop(self, page):
+    def _retire(self, page):
         page.users -= 1
         if page.users == 0:
             self.retired.append(page)
+
+    def _drop(self, page):
+        self._retire(page)
+        if not page.users:
             self.retry_releases()
 
     def _replace(self, block: int, page: Page | None) -> None:
@@ -254,9 +278,15 @@ class SourceLayer:
 
     def close(self):
         self.guard.check()
-        for block in tuple(self.pages):
-            self.release(block)
-        self.retry_releases()
+        try:
+            pipeline = vars(self.guard).get("writes")
+            if pipeline is not None:
+                pipeline.close()
+        finally:
+            for page in self.pages.values():
+                self._retire(page)
+            self.pages.clear()
+            self.retry_releases(drained=True)
 
     def bind_public(self, block: int, ref: ObjectRef, binding: PrefixBinding) -> None:
         self._check_page(block)
@@ -266,6 +296,7 @@ class SourceLayer:
         self._replace(block, Page(ref, self.public, self.full_mask, binding=binding))
 
     def share(self, block: int, op_id: str) -> ObjectRef:
+        self.guard.poll_seals(drain=True)
         page = self.pages[block]
         if page.valid != self.full_mask:
             raise ValueError("Cannot publish a partially written HiSparse source")
@@ -314,6 +345,7 @@ class SourceLayer:
     def gather(self, destination, pairs, stream=None, *, require_valid=True):
         from hisparse_onload.private_tail import PrivateTail
 
+        self.guard.poll_seals()
         by_page = defaultdict(list)
         destinations = {}
         padding = []
