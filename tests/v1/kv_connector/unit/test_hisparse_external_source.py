@@ -96,6 +96,64 @@ class TestExternalSource(unittest.TestCase):
         self.assertEqual(transfer.stats()["write_pipeline_peak"], 2)
         self.assertEqual(transfer.store.window_used, 0)
 
+    def test_private_tail_gather_fork_and_publish_after_seal(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.private_tail import PrivateTail
+        from hisparse_onload.testing import fixture_store
+
+        with patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="128"):
+            transfer = PageTransfer(fixture_store(1024), profile=True)
+        source = self.layer(transfer)
+        device = torch.arange(128, dtype=torch.uint8).reshape(2, 4, 16)
+        source.mirror(device, [(0, 4, 1)])
+        self.assertIsInstance(source.pages[1].ref, PrivateTail)
+        restored = torch.full_like(device, 255)
+        source.gather(restored, [(4 + i, i) for i in range(4)], require_valid=False)
+        self.assertTrue(torch.equal(restored[0, 0], device[0, 0]))
+        self.assertEqual(restored[0, 1:].count_nonzero().item(), 0)
+        with self.assertRaisesRegex(ValueError, "unwritten"):
+            source.gather(restored, [(5, 1)])
+        source.clone([(1, 2)])
+        with self.assertRaisesRegex(ValueError, "partially"):
+            source.share(2, "never")
+        source.mirror(device, [(5, 9, 1)])
+        original_owner = source.pages[1].owner
+        source.mirror(device, [(1, 5, 1)])
+        self.assertIs(source.pages[1].owner, original_owner)
+        dst = torch.zeros_like(device)
+        source.gather(dst, [(4, 0), (5, 1), (8, 2), (9, 3)])
+        self.assertEqual(dst[0, :, 0].tolist(), [0, 16, 0, 80])
+        self.assertEqual(transfer.stats()["write_tail_fork_bytes"], 64)
+        source.mirror(device, [(2, 6, 2)])
+        self.assertNotIsInstance(source.pages[1].ref, PrivateTail)
+        ref = source.share(1, "sealed")
+        with transfer.store.acquire_read(ref) as view:
+            self.assertEqual(bytes(view.view), bytes(range(64)))
+        source.close()
+        self.assertEqual(transfer.tail_pool.used, 0)
+
+    def test_failed_group_leaves_reused_tail_owner_readable(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.testing import fixture_store
+
+        with patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="128"):
+            transfer = PageTransfer(fixture_store(1024), profile=True)
+        source = self.layer(transfer)
+        device = torch.arange(128, dtype=torch.uint8).reshape(2, 4, 16)
+        source.mirror(device, [(0, 4, 1)])
+        owner = source.pages[1].owner
+        with patch.object(transfer.store, "private_request", side_effect=OSError):
+            with self.assertRaises(OSError):
+                source.mirror(device, [(1, 5, 1), (4, 8, 1)])
+        self.assertIs(source.pages[1].owner, owner)
+        self.assertEqual(source.pages[1].valid, 1)
+        restored = torch.zeros_like(device)
+        source.gather(restored, [(4, 0)])
+        self.assertTrue(torch.equal(restored[0, 0], device[0, 0]))
+        source.mirror(device, [(2, 5, 1)])
+        source.gather(restored, [(5, 1)])
+        self.assertTrue(torch.equal(restored[0, 1], device[0, 2]))
+
     def test_decode_batches_adjacent_public_page_reads(self):
         from hisparse_onload import PageTransfer
         from hisparse_onload.testing import NativeKVFixture, fixture_store
@@ -205,7 +263,12 @@ class TestExternalSource(unittest.TestCase):
         self.assertEqual(self.transfer.store.window_used, 0)
 
     def check_native_resolver(self, source, resident):
-        import vllm._C  # noqa: F401
+        try:
+            import vllm._C  # noqa: F401
+        except ModuleNotFoundError as error:
+            if error.name != "vllm._C":
+                raise
+            import vllm._C_stable_libtorch  # noqa: F401
 
         from vllm.v1.hisparse.runtime import (
             HiSparseCacheHandle,

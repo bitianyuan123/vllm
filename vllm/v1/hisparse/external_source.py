@@ -15,6 +15,7 @@ import torch
 
 if TYPE_CHECKING:
     from hisparse_onload import PageTransfer
+    from hisparse_onload.private_tail import PrivateTail
     from yr.datasystem.hisparse import ObjectRef, PrivateRequest
 
     from vllm.config import VllmConfig
@@ -80,7 +81,7 @@ class TransferGuard:
 
 @dataclass
 class Page:
-    ref: ObjectRef
+    ref: ObjectRef | PrivateTail
     transfer: PageTransfer
     valid: int
     owner: PrivateRequest | None = None
@@ -102,6 +103,7 @@ class SourceLayer:
         self.public = transfer
         self.guard = guard if guard is not None else TransferGuard()
         self.layout = RowLayout.linear(page_rows, row_bytes)
+        self.row_bytes = row_bytes
         self.page_rows = page_rows
         self.full_mask = (1 << page_rows) - 1
         self.page_bytes = page_rows * row_bytes
@@ -141,21 +143,32 @@ class SourceLayer:
 
     def _write(self, changes, raw, layout, stream):
         from hisparse_onload import DrainError
+        from hisparse_onload.private_tail import PrivateTail
 
         pending = {}
 
         def entries():
             for block, rows in changes.items():
                 base = self.pages.get(block) if len(rows) < self.page_rows else None
-                valid = base.valid if base else 0
+                written = 0
                 for row in rows:
-                    valid |= 1 << row
-                owner = self.public.store.private_request()
-                try:
-                    writer = self.public.for_store(owner.store)
-                except BaseException:
-                    owner.close()
-                    raise
+                    written |= 1 << row
+                valid = written | (base.valid if base else 0)
+                if (
+                    base is not None
+                    and base.users == 1
+                    and isinstance(base.ref, PrivateTail)
+                    and not base.valid & written
+                    and valid != self.full_mask
+                ):
+                    writer, owner = base.transfer, None
+                else:
+                    owner = self.public.store.private_request()
+                    try:
+                        writer = self.public.for_store(owner.store)
+                    except BaseException:
+                        owner.close()
+                        raise
                 pending[block] = writer, valid, owner
                 pairs = [(src, dst) for dst, src in rows.items()]
                 op_id = f"{self.writer_id}-{next(self.sequence)}"
@@ -165,19 +178,21 @@ class SourceLayer:
                     base_ref=base.ref if base else None,
                     base_store=base.transfer.store if base else None,
                 )
+                if valid != self.full_mask and getattr(writer, "tail_pool", None):
+                    options.update(
+                        tail_valid=valid, tail_exclusive=base is not None and base.users == 1
+                    )
                 yield block, writer, args, options
 
         try:
             with self.guard:
-                if len(changes) == 1 or not self.guard.writes.depth:
-                    for block, writer, args, options in entries():
-                        ref = writer.write(*args, **options)
-                        _, valid, owner = pending.pop(block)
-                        self._replace(block, Page(ref, writer, valid, owner=owner))
-                    return
-                refs = self.guard.writes.write_entries(
-                    self.public, entries(), self.page_bytes
-                )
+                if len(changes) == 1:
+                    block, writer, args, options = next(entries())
+                    refs = {block: writer.write(*args, **options)}
+                else:
+                    refs = self.guard.writes.write_entries(
+                        self.public, entries(), self.page_bytes
+                    )
         except DrainError:
             self.guard.undrained = pending
             raise
@@ -186,12 +201,17 @@ class SourceLayer:
 
             with ExitStack() as cleanup:
                 for _, _, owner in pending.values():
-                    cleanup.callback(owner.close)
+                    if owner is not None:
+                        cleanup.callback(owner.close)
             raise
 
         # Publish the new pages together before retiring any shared CoW bases.
         previous = []
         for block, (writer, valid, owner) in pending.items():
+            if owner is None:
+                page = self.pages[block]
+                page.ref, page.valid = refs[block], valid
+                continue
             if block in self.pages:
                 previous.append(self.pages[block])
             self.pages[block] = Page(refs[block], writer, valid, owner=owner, users=1)
@@ -292,8 +312,11 @@ class SourceLayer:
         return torch.as_strided(tensor, (length,), (1,)).view(torch.uint8)
 
     def gather(self, destination, pairs, stream=None, *, require_valid=True):
+        from hisparse_onload.private_tail import PrivateTail
+
         by_page = defaultdict(list)
         destinations = {}
+        padding = []
         for pair in pairs:
             if len(pair) == 2:
                 src, dst = pair
@@ -313,10 +336,15 @@ class SourceLayer:
             destinations[dst] = src
             block, row = divmod(src, self.page_rows)
             self._check_page(block)
-            if require_valid and not self.pages[block].valid & (1 << row):
-                raise ValueError("Decode requested an unwritten HiSparse row")
+            page = self.pages[block]
+            if not page.valid & (1 << row):
+                if require_valid:
+                    raise ValueError("Decode requested an unwritten HiSparse row")
+                if isinstance(page.ref, PrivateTail):
+                    padding.append((0, dst))
+                    continue
             by_page[block, request_slot].append((row, dst))
-        if not by_page:
+        if not by_page and not padding:
             return
         layout = self._tensor_layout(destination)
         raw = self._raw(destination)
@@ -328,12 +356,23 @@ class SourceLayer:
             item = (page.ref, raw, self.layout, layout, rows)
             reads.append(
                 (
-                    page.transfer,
+                    page.ref if isinstance(page.ref, PrivateTail) else page.transfer,
                     str(request_slot) if request_slot is not None else None,
                     item,
                 )
             )
         with self.guard:
+            if padding:
+                from hisparse_onload import RowLayout, gather_rows
+
+                gather_rows(
+                    bytes(self.row_bytes),
+                    raw,
+                    RowLayout.linear(1, self.row_bytes),
+                    layout,
+                    padding,
+                    stream=stream,
+                ).wait()
             gather_scoped(reads, stream=stream)
 
     def gather_mask(
