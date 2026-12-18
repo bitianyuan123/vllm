@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -275,6 +276,7 @@ class PrefixWorker:
                 )
         self.pending = ()
         self.verified_pages: dict[str, int | None] = {}
+        self._undrained_holds: list[ExitStack] = []
         self.finished = set()
         self.failed = set()
 
@@ -357,8 +359,10 @@ class PrefixWorker:
         pages, self.pending = self.pending, ()
         if not pages:
             return
-        keys = list(dict.fromkeys(p.key for p in pages))
-        manifests = dict(zip(keys, self.transfer.store.resolve(keys), strict=True))
+        from hisparse_onload.prefix_snapshot import PrefixLookup
+
+        lookup = PrefixLookup(self.transfer.store, (p.key for p in pages))
+        manifests = lookup.manifests()
         for page in pages:
             req_id = page.request_id
             verified = self.verified_pages.get(req_id, 0)
@@ -378,7 +382,7 @@ class PrefixWorker:
             elif not self._matches_local(page, existing):
                 continue
             try:
-                binding = PrefixBinding(self.transfer.store.retain(page.key))
+                binding = PrefixBinding(lookup.retain(page.key))
             except KeyError:
                 continue
             try:
@@ -387,43 +391,60 @@ class PrefixWorker:
             finally:
                 binding.drop()
 
+    def _index_reads(self, imports):
+        for page, binding in imports:
+            for name in self.layout.indexers:
+                for i, block in enumerate(page.index_blocks):
+                    raw, physical, packed, pairs, size = self._index(name, block)
+                    ref = binding.shards[f"index/{name}/{i}"]
+                    if size != ref.size:
+                        raise ValueError("HiSparse indexer size mismatch")
+                    yield ref, raw, packed, physical, pairs
+
+    def _load_request(self, req_id, pages):
+        from hisparse_onload import DrainError
+        from hisparse_onload.prefix_snapshot import PrefixLookup
+
+        if self.verified_pages.get(req_id, 0) is None:
+            raise ValueError("Request history previously diverged")
+        if any(
+            req_id != page.request_id or page.position != position
+            for position, page in enumerate(pages)
+        ):
+            raise ValueError("Noncontiguous HiSparse prefix import")
+        lookup = PrefixLookup(self.transfer.store, (p.key for p in pages))
+        imports = []
+        with ExitStack() as holds:
+            for page in pages:
+                binding = PrefixBinding(lookup.retain(page.key))
+                holds.callback(binding.drop)
+                if binding.shards.keys() != self.layout.shards:
+                    raise ValueError("Missing HiSparse prefix dependency")
+                if page.verify_only:
+                    if not self._matches_local(page, binding.shards):
+                        raise ValueError(
+                            "Local prefix bytes differ from the public history"
+                        )
+                else:
+                    imports.append((page, binding))
+            if imports:
+                try:
+                    self.transfer.gather_batch(
+                        self._index_reads(imports), request_id=req_id
+                    )
+                except DrainError:
+                    self._undrained_holds.append(holds.pop_all())
+                    raise
+                for page, binding in imports:
+                    self._bind_sources(page, binding)
+            self.verified_pages[req_id] = len(pages)
+
     def load(self, requests):
         from hisparse_onload import DrainedWriteError
 
         for req_id, pages in requests.items():
             try:
-                if self.verified_pages.get(req_id, 0) is None:
-                    raise ValueError("Request history previously diverged")
-                for position, page in enumerate(pages):
-                    if req_id != page.request_id or page.position != position:
-                        raise ValueError("Noncontiguous HiSparse prefix import")
-                    binding = PrefixBinding(self.transfer.store.retain(page.key))
-                    try:
-                        shards = binding.shards
-                        if shards.keys() != self.layout.shards:
-                            raise ValueError("Missing HiSparse prefix dependency")
-                        if page.verify_only:
-                            if not self._matches_local(page, shards):
-                                raise ValueError(
-                                    "Local prefix bytes differ from the public history"
-                                )
-                            self.verified_pages[req_id] = position + 1
-                            continue
-                        index_reads = []
-                        for name in self.layout.indexers:
-                            for i, block in enumerate(page.index_blocks):
-                                raw, physical, packed, pairs, size = self._index(
-                                    name, block
-                                )
-                                ref = shards[f"index/{name}/{i}"]
-                                if size != ref.size:
-                                    raise ValueError("HiSparse indexer size mismatch")
-                                index_reads.append((ref, raw, packed, physical, pairs))
-                        self.transfer.gather_batch(index_reads, request_id=req_id)
-                        self._bind_sources(page, binding)
-                        self.verified_pages[req_id] = position + 1
-                    finally:
-                        binding.drop()
+                self._load_request(req_id, tuple(pages))
             except (BufferError, KeyError, ValueError, DrainedWriteError) as exc:
                 if (
                     isinstance(exc, BufferError)

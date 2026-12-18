@@ -79,9 +79,11 @@ class TestExternalSource(unittest.TestCase):
                 raise RuntimeError("injected mirror failure")
             return finish(writer, op_id, write, done, *args)
 
-        with patch.object(PageTransfer, "_finish_write", fail_one):
-            with self.assertRaisesRegex(RuntimeError, "injected mirror failure"):
-                source.mirror(updated, runs)
+        with (
+            patch.object(PageTransfer, "_finish_write", fail_one),
+            self.assertRaisesRegex(RuntimeError, "injected mirror failure"),
+        ):
+            source.mirror(updated, runs)
         self.assertIs(source.pages[1], first)
         self.assertIs(source.pages[2], second)
         self.assertEqual((first.users, second.users), (2, 1))
@@ -142,9 +144,11 @@ class TestExternalSource(unittest.TestCase):
         device = torch.arange(128, dtype=torch.uint8).reshape(2, 4, 16)
         source.mirror(device, [(0, 4, 1)])
         owner = source.pages[1].owner
-        with patch.object(transfer.store, "private_request", side_effect=OSError):
-            with self.assertRaises(OSError):
-                source.mirror(device, [(1, 5, 1), (4, 8, 1)])
+        with (
+            patch.object(transfer.store, "private_request", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            source.mirror(device, [(1, 5, 1), (4, 8, 1)])
         self.assertIs(source.pages[1].owner, owner)
         self.assertEqual(source.pages[1].valid, 1)
         restored = torch.zeros_like(device)
@@ -154,7 +158,9 @@ class TestExternalSource(unittest.TestCase):
         source.gather(restored, [(5, 1)])
         self.assertTrue(torch.equal(restored[0, 1], device[0, 2]))
 
-    @patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="128", HISPARSE_ASYNC_SEAL_DEPTH="2")
+    @patch.dict(
+        os.environ, HISPARSE_PRIVATE_TAIL_BYTES="128", HISPARSE_ASYNC_SEAL_DEPTH="2"
+    )
     def test_pending_seal_is_readable_by_clone_and_drained_before_publication(self):
         from hisparse_onload import PageTransfer
         from hisparse_onload.private_tail import PrivateTail
@@ -195,7 +201,9 @@ class TestExternalSource(unittest.TestCase):
         self.assertEqual(tx.tail_pool.used, 0)
         self.assertEqual(tx.store.window_used, 0)
 
-    @patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="128", HISPARSE_ASYNC_SEAL_DEPTH="2")
+    @patch.dict(
+        os.environ, HISPARSE_PRIVATE_TAIL_BYTES="128", HISPARSE_ASYNC_SEAL_DEPTH="2"
+    )
     def test_shared_or_overwritten_tail_cannot_defer(self):
         from hisparse_onload import PageTransfer
         from hisparse_onload.private_tail import PrivateTail
@@ -216,7 +224,9 @@ class TestExternalSource(unittest.TestCase):
         source.gather(restored, [(6, 0), (10, 1), (11, 2)])
         self.assertEqual(restored[0, :3, 0].tolist(), [32, 64, 80])
 
-    @patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="128", HISPARSE_ASYNC_SEAL_DEPTH="2")
+    @patch.dict(
+        os.environ, HISPARSE_PRIVATE_TAIL_BYTES="128", HISPARSE_ASYNC_SEAL_DEPTH="2"
+    )
     def test_last_user_release_drains_pending_seal_and_reclaims_committed_page(self):
         from hisparse_onload import PageTransfer
         from hisparse_onload.testing import fixture_store
@@ -239,7 +249,9 @@ class TestExternalSource(unittest.TestCase):
         with self.assertRaises((KeyError, ValueError, RuntimeError)):
             page.owner.store.acquire_read(page.ref)
 
-    @patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="128", HISPARSE_ASYNC_SEAL_DEPTH="2")
+    @patch.dict(
+        os.environ, HISPARSE_PRIVATE_TAIL_BYTES="128", HISPARSE_ASYNC_SEAL_DEPTH="2"
+    )
     def test_failed_seal_rejects_reads_and_sharing_but_releases_owners(self):
         from hisparse_onload import PageTransfer
         from hisparse_onload.testing import fixture_store
@@ -278,10 +290,44 @@ class TestExternalSource(unittest.TestCase):
             shared_host_region=None,
             external_sources=(first, second),
         )
-        with patch.object(worker, "release_pinned_state"):
-            with self.assertRaisesRegex(RuntimeError, "seal failed"):
-                worker.HiSparseConnectorWorker.shutdown(engine)
+        with (
+            patch.object(worker, "release_pinned_state"),
+            self.assertRaisesRegex(RuntimeError, "seal failed"),
+        ):
+            worker.HiSparseConnectorWorker.shutdown(engine)
         second.close.assert_called_once()
+
+    def test_import_batches_prefix_metadata_and_indexer_reads(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.testing import NativeKVFixture, fixture_store
+
+        client = NativeKVFixture()
+        store = fixture_store(256, client=client)
+        with patch.dict(os.environ, HISPARSE_BATCH_ACQUIRE="1"):
+            transfer = PageTransfer(store)
+        layer = self.layer(transfer)
+        layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("idx",)), "test")
+        index = torch.zeros((4, 16), dtype=torch.uint8)
+        worker = PrefixWorker(layout, transfer, {"kv": layer}, {"idx": index}, 4)
+        pages = []
+        for i, key in enumerate(layout.keys(range(12), "same")):
+            block = i + 1
+            refs = {
+                "source/kv/0": store.put(f"kv{block}", bytes([block]) * 64),
+                "index/idx/0": store.put(f"idx{block}", bytes([block]) * 16),
+            }
+            store.publish_manifest(key, refs, op_id=f"pub{block}")
+            pages.append(PrefixPage(key, (block,), (block,), "reader", i))
+        with patch.object(client, "get", wraps=client.get) as get:
+            worker.load({"reader": pages})
+        self.assertEqual(worker.drain(), ({"reader"}, set()))
+        self.assertEqual(index[:, 0].tolist(), [0, 1, 2, 3])
+        metadata = [3] if hasattr(store, "resolve_snapshot") else [1, 1, 1]
+        self.assertEqual([len(c.args[0]) for c in get.call_args_list], metadata + [3])
+        self.assertEqual(set(layer.pages), {1, 2, 3})
+        for block in (1, 2, 3):
+            layer.release(block)
+        self.assertFalse(any(client.refcounts.values()))
 
     def test_decode_batches_adjacent_public_page_reads(self):
         from hisparse_onload import PageTransfer
@@ -311,7 +357,9 @@ class TestExternalSource(unittest.TestCase):
 
         cache = HostPageCache(64, pin_memory=False)
         self.addCleanup(cache.close)
-        transfer = PageTransfer(self.connect(), host_cache=cache, admission_hits=1, profile=True)
+        transfer = PageTransfer(
+            self.connect(), host_cache=cache, admission_hits=1, profile=True
+        )
         source = self.layer(transfer)
         rows = torch.arange(128, dtype=torch.uint8).view(2, 4, 16)
         source.mirror(rows, [(4, 4, 4)])
