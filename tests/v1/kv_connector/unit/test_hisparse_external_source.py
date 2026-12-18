@@ -679,7 +679,8 @@ class TestExternalSource(unittest.TestCase):
 
     def _flush_after_first_miss(self, worker, barrier):
         store = worker.transfer.store
-        resolve = store.resolve
+        method = "resolve_snapshot" if hasattr(store, "resolve_snapshot") else "resolve"
+        resolve = getattr(store, method)
         first_lookup = True
 
         def lookup(keys):
@@ -687,11 +688,14 @@ class TestExternalSource(unittest.TestCase):
             current = resolve(keys)
             if first_lookup:
                 first_lookup = False
-                self.assertEqual(current, [None])
+                pages = (
+                    list(current.values()) if method == "resolve_snapshot" else current
+                )
+                self.assertEqual(pages, [None])
                 barrier.wait()
             return current
 
-        with patch.object(store, "resolve", lookup):
+        with patch.object(store, method, lookup):
             worker.flush()
 
     def test_concurrent_prefix_candidates(self):
