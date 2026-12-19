@@ -372,6 +372,12 @@ def release_dynamo_tracked_fakes():
     """
     from torch._dynamo import convert_frame
 
+    # torch < 2.15 has no clear_compile_context_weakrefs; the memory
+    # optimization this fixture applies is not needed there, so no-op it.
+    if not hasattr(convert_frame, "clear_compile_context_weakrefs"):
+        yield
+        return
+
     original = convert_frame.clear_compile_context_weakrefs
 
     def clear_compile_context_weakrefs(tracer_output, compiler_fn):

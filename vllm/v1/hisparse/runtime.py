@@ -25,6 +25,11 @@ from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.hisparse.backend import get_hisparse_backend
+from vllm.v1.hisparse.external_source import (
+    SourceLayer,
+    TransferGuard,
+    source_store_config,
+)
 from vllm.v1.hisparse.types import HiSparseResidencyUpdate
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
@@ -271,13 +276,31 @@ class HiSparseHostPool:
         self.registered: torch.Tensor | None = None
         self.shared_region: SharedOffloadRegion | None = None
         self.pinned: list[torch.Tensor] = []
+        self.external_transfer = None
+        self.external_guard = None
+        config = source_store_config(vllm_config)
+        if config is not None:
+            if not current_platform.is_cuda():
+                raise ValueError("DataSystem HiSparse requires a CUDA worker")
+            from hisparse_onload import PageTransfer, open_store
+
+            self.external_transfer = PageTransfer(
+                open_store(
+                    config,
+                    require_prefix_candidate=vllm_config.cache_config.enable_prefix_caching,
+                )
+            )
+            self.external_guard = TransferGuard()
 
     def allocate(self, size: int) -> torch.Tensor:
         if self.backing is not None:
             assert self.backing.numel() == size, "HiSparse host pool size changed."
             return self.backing
         config = self.kv_cache_config
-        if config.hisparse_shared_host_pool:
+        if self.external_transfer is not None:
+            self.backing = torch.empty(size, dtype=torch.int8, device="meta")
+            self.registered = self.backing
+        elif config.hisparse_shared_host_pool:
             tensor_sizes = [
                 size
                 for _, size in sorted(
@@ -322,14 +345,20 @@ def get_hisparse_host_pool(
 
 
 def drop_hisparse_host_pool(vllm_config: VllmConfig) -> None:
-    _host_pools.pop(vllm_config.instance_id, None)
+    pool = _host_pools.get(vllm_config.instance_id)
+    if pool is not None:
+        cache = getattr(pool.external_transfer, "host_cache", None)
+        if cache is not None:
+            cache.close()
+        del _host_pools[vllm_config.instance_id]
 
 
 def use_shared_hisparse_host_pool(vllm_config: VllmConfig) -> bool:
     """Whether replicated MLA host KV can share one mmap per node."""
     parallel = vllm_config.parallel_config
     return (
-        get_hisparse_backend().supports_shared_host_pool
+        source_store_config(vllm_config) is None
+        and get_hisparse_backend().supports_shared_host_pool
         and parallel.tensor_parallel_size > 1
         and parallel.pipeline_parallel_size == 1
         and parallel.prefill_context_parallel_size == 1
@@ -690,6 +719,7 @@ class HiSparseIndexGroup:
             copy_stream if copy_stream is not None else _create_copy_stream(device)
         )
         self.logical_topk_ready = logical_topk_ready
+        self.external_plans = {}
         self.followers: list[HiSparseRuntime] = []
         stats_dtype = get_hisparse_backend().stats_dtype
         self.swap_stats = torch.zeros(2, dtype=stats_dtype, device=device)
@@ -770,6 +800,7 @@ class HiSparseRuntime:
 
     def _reset_binding_state(self) -> None:
         self.cache_ops: Any = None
+        self.external_source: SourceLayer | None = None
         self.host_pool: HiSparseHostPool | None = None
         self.request_state_indices: torch.Tensor | None = None
         self.device_group_index = -1
@@ -838,6 +869,14 @@ class HiSparseRuntime:
             )
         # Host-resident pool: the cache itself is the only full-size store;
         # every allocated slot is written before the indexer can select it.
+        if self.external_source is not None:
+            rows = kv_cache.numel() // self.row_width
+            self._host_cache = torch.empty(
+                (1, self.row_width), dtype=self.kv_dtype, device="cpu"
+            ).expand(rows, -1)
+            self.registered_host_pool = kv_cache
+            self.cache_ops = self.backend.create_cache_ops(self)
+            return
         if kv_cache.device.type != "cpu":
             raise ValueError(
                 "HiSparse requires a host-resident KV pool; got a KV cache "
@@ -881,6 +920,13 @@ class HiSparseRuntime:
             self.backend.gather_device_rows(
                 device_cache, staged.view(-1, row_width), plan.gpu_row_ids[0]
             )
+        if self.external_source is not None:
+            if num_blocks:
+                staged[0].zero_()
+            self.external_source.gather_mask(
+                staged, plan.row_ids, plan.dst_rows, plan.miss_mask
+            )
+            return staged
         self.cache_ops.hisparse_gather_plan(
             kv_cache.view(-1, row_width),
             staged,
@@ -920,6 +966,8 @@ class HiSparseRuntime:
         key = _ubatch_key()
         self._swap_step[key] = 0
         self._swap_staged[key] = False
+        if self.external_source is not None and self.is_group_leader:
+            self.index_group.external_plans.pop(key, None)
 
     @property
     def max_swap_rows(self) -> int:
@@ -982,6 +1030,10 @@ class HiSparseRuntime:
         swap_device_physical_rows = shared.swap_device_physical_rows[shared_rows]
         swap_counts = shared.swap_counts[shared_rows]
 
+        if self.external_source is not None:
+            group.external_plans.setdefault(_ubatch_key(), {}).pop(
+                (shared_rows.start, shared_rows.stop), None
+            )
         # Rows past num_valid_rows and rows without request state come out as
         # -1 so the attention kernel masks them.
         self.cache_ops.hisparse_resolve_residency(
@@ -1012,9 +1064,39 @@ class HiSparseRuntime:
             num_valid_rows,
         )
 
-    def _swap_rows(self, shared_rows: slice) -> None:
+    def _swap_rows(
+        self, shared_rows: slice, req_id_per_token: torch.Tensor, first_request: int
+    ) -> None:
         hot = self.hot
         shared = self.index_group.shared_topk
+        if self.external_source is not None:
+            try:
+                plans = self.index_group.external_plans[_ubatch_key()]
+                key = shared_rows.start, shared_rows.stop
+                if key not in plans:
+                    plans[key] = self.external_source.compact_pairs(
+                        shared.swap_host_physical_rows[shared_rows],
+                        shared.swap_device_physical_rows[shared_rows],
+                        shared.swap_counts[shared_rows],
+                        req_id_per_token=(
+                            req_id_per_token
+                            if getattr(
+                                self.external_source.public, "request_affinity", False
+                            )
+                            else None
+                        ),
+                        state_indices=(
+                            self.request_state_indices[first_request:]
+                            if self.request_state_indices is not None
+                            else None
+                        ),
+                    )
+                self.external_source.gather(hot.cache, plans[key])
+            except Exception:
+                if self.external_source.guard.error is None:
+                    self.index_group.device_global_indices.fill_(-1)
+                raise
+            return
         self.cache_ops.hisparse_gather_compact(
             self.host_cache,
             hot.cache,
@@ -1061,15 +1143,19 @@ class HiSparseRuntime:
             if device_handle.forward.prefetch_decode_group:
                 runtimes.extend(group.followers)
             for runtime in runtimes:
-                runtime._swap_rows(shared_rows)
+                runtime._swap_rows(
+                    shared_rows, req_id_per_token, device_handle.forward.request_offset
+                )
                 runtime._mark_staged(group.copy_stream)
 
-    def _stage_this_layer(self, shared_rows: slice) -> None:
+    def _stage_this_layer(
+        self, shared_rows: slice, req_id_per_token: torch.Tensor, first_request: int
+    ) -> None:
         group = self.index_group
         compute_stream = torch.accelerator.current_stream()
         group.copy_stream.wait_stream(compute_stream)
         with group.copy_stream:
-            self._swap_rows(shared_rows)
+            self._swap_rows(shared_rows, req_id_per_token, first_request)
             self._mark_staged(group.copy_stream)
 
     def _mark_staged(self, stream: torch.Stream) -> None:
@@ -1120,7 +1206,9 @@ class HiSparseRuntime:
             )
 
         if not self._swap_staged[_ubatch_key()]:
-            self._stage_this_layer(shared_rows)
+            self._stage_this_layer(
+                shared_rows, req_id_per_token, device_handle.forward.request_offset
+            )
         self.wait_for_staged_swap()
 
         physical_topk_indices = group.shared_topk.physical_topk_indices[shared_rows]

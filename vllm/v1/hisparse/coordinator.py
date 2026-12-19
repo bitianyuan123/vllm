@@ -109,6 +109,7 @@ class HiSparseCoordinator:
     ) -> None:
         # Spec decode step tokens an import needs beyond its sequence.
         self.import_step_tokens = import_step_tokens
+        self.prompt_prefix_only = False
         self.num_reprefillable_tokens = num_reprefillable_tokens
         groups = kv_cache_config.kv_cache_groups
 
@@ -617,6 +618,8 @@ class HiSparseCoordinator:
         manager = self.host_manager
         if manager is None:
             return
+        if self.prompt_prefix_only:
+            num_computed_tokens = min(num_computed_tokens, request.num_prompt_tokens)
         # A lookahead hash arrives only once the tokens after its page are known.
         num_computed_tokens = min(
             num_computed_tokens,

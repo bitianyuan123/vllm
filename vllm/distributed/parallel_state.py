@@ -2729,7 +2729,10 @@ def cleanup_dist_env_and_memory(shutdown_ray: bool = False):
 
             reset_buffer_cache()
         torch.accelerator.empty_cache()
-        torch.accelerator.empty_host_cache()
+        # torch.accelerator.empty_host_cache exists on torch >= 2.15 only.
+        empty_host_cache = getattr(torch.accelerator, "empty_host_cache", None)
+        if empty_host_cache is not None:
+            empty_host_cache()
 
     logger.debug_once("[shutdown] Distributed: cleanup complete")
 
