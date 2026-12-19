@@ -512,6 +512,7 @@ class TestExternalSource(unittest.TestCase):
         source.mirror(data, [(0, 4, 4)])
         target = torch.full_like(data, 255)
         shared = _SharedTopKState(torch.device("cpu"), 4, 1)
+        shared.bind_external_storage()
         runtime = HiSparseRuntime.__new__(HiSparseRuntime)
         runtime.hot = SimpleNamespace(
             cache=target, block_size=4, attention_block_stride=64
@@ -540,8 +541,9 @@ class TestExternalSource(unittest.TestCase):
             shared.swap_host_physical_rows.copy_(ids([[4], [5], [6], [7]]))
             shared.swap_device_physical_rows.copy_(ids([[0], [1], [2], [3]]))
             shared.physical_topk_indices.copy_(ids([[0], [1], [2], [-1]]))
-            shared.swap_counts.copy_(ids([1, 1, 1, 0]))
+            shared.swap_counts.copy_(ids([1, 1, 1, 0]) if has_miss else ids([0] * 4))
 
+        has_miss = True
         runtime.cache_ops = SimpleNamespace(hisparse_resolve_residency=native_resolve)
         transfer = source.pages[1].transfer
         with (
@@ -549,13 +551,14 @@ class TestExternalSource(unittest.TestCase):
             patch.object(transfer, "gather", wraps=transfer.gather) as gather,
         ):
 
-            def resolve(state_indices, req_ids, first_request=0):
+            def resolve(state_indices, req_ids, first_request=0, *, resident=False):
                 runtime.begin_forward()
                 runtime.request_state_indices = ids(state_indices)
                 return runtime.resolve_residency(
                     device_handle=SimpleNamespace(
-                        block_table=None,
-                        view=None,
+                        block_table=ids([[1], [1]]) if resident else None,
+                        view=SimpleNamespace(block_size=4) if resident else None,
+                        all_context_pages_on_device=resident,
                         forward=SimpleNamespace(
                             prefetch_decode_group=False,
                             token_offset=0,
@@ -596,6 +599,40 @@ class TestExternalSource(unittest.TestCase):
                 resolve([-1, 7], [0, 1, 0, -1])
             gather.assert_not_called()
             self.assertEqual(runtime.index_group.device_global_indices.tolist(), [-1])
+
+            has_miss = False
+            with patch.object(
+                source, "prepare_misses", wraps=source.prepare_misses
+            ) as export:
+                slots = resolve([7, 31], [1, 0, 1, -1], resident=True)
+                self.assertEqual(slots.flatten().tolist(), [0, 1, 2, -1])
+                export.assert_not_called()
+                gather.assert_not_called()
+                source.guard.exporter.device_fast_path = False
+                resolve([7, 31], [1, 0, 1, -1], resident=True)
+                export.assert_called_once()
+                source.guard.exporter.device_fast_path = True
+                has_miss = True
+                with self.assertRaisesRegex(
+                    RuntimeError, "Unexpected HiSparse host miss"
+                ):
+                    resolve([7, 31], [1, 0, 1, -1], resident=True)
+
+    def test_source_pool_shares_guard_but_not_layer_mappings(self):
+        from vllm.v1.hisparse.external_source import PageSourcePool
+        from vllm.v1.hisparse.plan_export import HostPlanExporter
+
+        pool = PageSourcePool(self.transfer, HostPlanExporter("packed"))
+        self.addCleanup(pool.close)
+        host = torch.empty((16, 4, 8), dtype=torch.float16, device="meta")
+        first, second = pool.bind_layer(host), pool.bind_layer(host)
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        self.assertIs(first.guard, second.guard)
+        self.assertEqual(first.row_bytes, 16)
+        first.mirror(torch.zeros((1, 4, 16), dtype=torch.uint8), [(0, 4, 4)])
+        self.assertIn(1, first.pages)
+        self.assertNotIn(1, second.pages)
 
     def test_malformed_gather_plan_rejected_before_first_copy(self):
         source = self.layer()

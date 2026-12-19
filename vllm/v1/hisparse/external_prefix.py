@@ -14,13 +14,16 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from vllm.v1.hisparse.external_source import SourceLayer
+from vllm.v1.hisparse.source_config import uses_external_prefix
+
 if TYPE_CHECKING:
     from hisparse_onload import PageTransfer
     from yr.datasystem.hisparse import HiSparseStore, LogicalRef
 
     from vllm.config import VllmConfig
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-    from vllm.v1.hisparse.external_source import SourceLayer
+    from vllm.v1.hisparse.source import HiSparseSource
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -69,12 +72,16 @@ class PrefixLayout:
             config.cache_config.get_resolved_kv_cache_layout().value,
         )
         groups = caches.kv_cache_groups
-        source_id, source = next(
-            (i, g) for i, g in enumerate(groups) if g.host_resident
-        )
-        index_id, index = next(
+        sources = [(i, g) for i, g in enumerate(groups) if g.host_resident]
+        indexers = [
             (i, g) for i, g in enumerate(groups) if g.role == "hisparse_indexer"
-        )
+        ]
+        if len(sources) != 1 or len(indexers) != 1 or indexers[0][1].host_resident:
+            raise ValueError(
+                "Joint HiSparse prefixes require one host group and one device "
+                "indexer group."
+            )
+        (source_id, source), (index_id, index) = sources[0], indexers[0]
         if any(
             g.enable_kv_transfer
             for i, g in enumerate(groups)
@@ -122,9 +129,7 @@ class PrefixLayout:
 
 
 class PrefixScheduler:
-    def __init__(self, store: HiSparseStore, layout: PrefixLayout, *, enabled=True):
-        self.enabled = enabled
-        self.releases = set()
+    def __init__(self, store: HiSparseStore, layout: PrefixLayout):
         self.store = store
         self.layout = layout
         self.keys = {}
@@ -151,8 +156,7 @@ class PrefixScheduler:
     def match(self, request: Request, computed: int) -> tuple[int, bool]:
         unit = self.layout.rows
         if (
-            not self.enabled
-            or request.skip_reading_external_kv
+            request.skip_reading_external_kv
             or request.request_id in self.failed
             or computed % unit
         ):
@@ -197,13 +201,14 @@ class PrefixScheduler:
     def commands(self, requests, scheduled):
         saves = []
         unit = self.layout.rows
-        for req_id, start, count in scheduled if self.enabled else ():
+        for req_id, start, count in scheduled:
             request = requests[req_id]
             stop = min(start + count, request.num_prompt_tokens) // unit
             if stop <= start // unit:
                 continue
             keys = self._keys(request)
             if keys:
+                assert self.manager is not None
                 ids = self.manager.get_block_ids(req_id)
                 first = self.sent_pages.get(req_id, 0)
                 if first > start // unit:
@@ -241,6 +246,33 @@ class PrefixBinding:
 
 
 class PrefixWorker:
+    @classmethod
+    def bind_if_joint(
+        cls,
+        config: VllmConfig,
+        caches: KVCacheConfig,
+        transfer: PageTransfer,
+        sources: dict[str, HiSparseSource],
+        kv_caches: dict[str, torch.Tensor],
+    ) -> PrefixWorker | None:
+        if not uses_external_prefix(config):
+            return None
+        layout = PrefixLayout.from_config(config, caches)
+        pages = {}
+        for name, source in sources.items():
+            if not isinstance(source, SourceLayer):
+                raise TypeError(
+                    "Joint HiSparse publication requires page-backed sources"
+                )
+            pages[name] = source
+        return cls(
+            layout,
+            transfer,
+            pages,
+            {name: kv_caches[name] for name in layout.indexers},
+            caches.num_blocks,
+        )
+
     def __init__(
         self,
         layout: PrefixLayout,
@@ -274,7 +306,7 @@ class PrefixWorker:
                 raise ValueError(
                     "DataSystem window_bytes must accommodate one indexer block"
                 )
-        self.pending = ()
+        self.pending: tuple[PrefixPage, ...] = ()
         self.verified_pages: dict[str, int | None] = {}
         self._undrained_holds: list[ExitStack] = []
         self.finished = set()

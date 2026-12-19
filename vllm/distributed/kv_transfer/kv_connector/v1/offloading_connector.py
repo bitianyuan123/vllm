@@ -197,6 +197,9 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         bound = min(per_group_hits[group_id] for group_id in self._bounding_group_ids)
         return max(0, bound - num_computed_tokens)
 
+    def get_loaded_kv_cache_group_ids(self, request: Request) -> tuple[int, ...]:
+        return get_offloading_group_ids(self._kv_cache_config)
+
     def get_external_cache_hit_sources(
         self,
         request: "Request",

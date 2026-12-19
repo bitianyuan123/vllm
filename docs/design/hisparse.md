@@ -138,12 +138,12 @@ the largest required page.
 Set `rh2d_mode` in the same source configuration to choose the worker's read
 path. The default `staged` gathers from a host lease. With `required`, the
 worker needs a verified device-read provider for its CUDA allocations and fails
-if it cannot deliver the selected rows directly. The scheduler opens a
-host-only session for prefix directory lookups. Both modes use the same
+if it cannot deliver the selected rows directly. In joint prefix mode, the
+scheduler opens a host-only session for directory lookups. Both modes use the same
 publication and writeback APIs.
 
-Use a single CUDA rank with eager execution, single-token decode and
-`HiSparseConnector` as the sole connector. Install `hisparse-onload` and a
+Start with one CUDA rank, eager execution, single-token decode and
+a standalone `HiSparseConnector`. Install `hisparse-onload` and a
 Yuanrong DataSystem SDK that supplies `HiSparseStore.prefix_candidate` on
 both the scheduler and the worker. Example connector options for a local
 reader and a separate write owner:
@@ -174,6 +174,98 @@ To reclaim a producer's partial uploads after a process crash, configure
 `candidate_journal_dir` on persistent storage local to that producer. Once
 the writer and its outstanding requests have stopped, use the same DataSystem
 owner and namespace to reconcile its candidate records.
+
+### External source and indexer ownership
+
+The scheduler keeps its existing host blocks, device leases, residency
+updates and hot-slot policy. A worker binds one `HiSparseSource` per layer
+through `PageSourcePool`. The normal pinned path continues to use the native
+resolver and gather. A logical host block in the external configuration can
+refer to a private tail, a sealed object or a shared prefix page.
+
+With prefix caching, choose one owner for the indexer.
+
+- `joint` is the default for a standalone `HiSparseConnector`. A manifest
+  covers the complete host page and its indexer group. A pending full tail
+  must finish sealing before comparison against an existing manifest.
+  A mismatch keeps the local version private. This is the cross-worker path.
+- `offloader` requires a `MultiConnector` containing a single built-in
+  `HiSparseConnector` and a single built-in `OffloadingConnector`. Both use
+  `kv_both`. Use the default load policy and explicit budgets. The native
+  offloader restores only the missing indexer suffix within the contiguous
+  locally indexed host prefix. A lost host mapping shortens that prefix.
+  No joint manifest is published or imported in this mode.
+- With prefix caching disabled, the standalone source keeps private pages
+  and still receives block releases. No prefix service is opened.
+
+For example, the following split configuration uses an explicit logical
+history size and an independent CPU budget for the indexer. Enable prefix
+caching and eager host mirrors. Replace the endpoint and namespace before use.
+
+```json
+{
+  "kv_connector": "MultiConnector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "connectors": [
+      {
+        "kv_connector": "HiSparseConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+          "host_pool_gib": 8,
+          "hisparse_indexer_mode": "offloader",
+          "hisparse_plan_export": "auto",
+          "hisparse_device_fast_path": true,
+          "hisparse_graph_mode": "eager",
+          "hisparse_source_store": {
+            "local": {"host": "127.0.0.1", "port": 31501},
+            "namespace": "mla-local-index",
+            "window_bytes": 67108864
+          }
+        }
+      },
+      {
+        "kv_connector": "OffloadingConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"cpu_bytes_to_use": 1073741824}
+      }
+    ]
+  }
+}
+```
+
+### Plan export and CUDA graphs
+
+All four `hisparse_*` policy options belong beside `hisparse_source_store`.
+When the coordinator proves the whole batch resident, the device resolver
+still computes physical attention indices. A device assertion checks that
+the miss counts are zero. Disable `hisparse_device_fast_path` for a control run.
+
+For other batches, `packed` copies the resolver's contiguous row and count
+views into one pinned snapshot. Request affinity adds the request and state
+tables before this copy. Followers share the resulting host plan within their
+microbatch. `compact` keeps the device filtering path. `auto` selects packed
+up to 128 KiB of metadata, then compact. Large, sparse plans can favor compact.
+The threshold is a tuning parameter for experiments. Use `HISPARSE_PROFILE=1`
+to inspect resolver counters. Host-mediated misses and nonempty write mirrors
+still require synchronization.
+
+External sources default to eager execution. The experimental
+`hisparse_graph_mode="piecewise"` requires one CUDA rank, an unmodified
+built-in MLA model with `index_topk`, no speculative decoding, no DBO,
+`enforce_eager=False`, `cudagraph_mode="PIECEWISE"` and
+`use_inductor_graph_partition=False`.
+
+- For generic DeepSeek V2/V3, disable breakable graphs, use `VLLM_COMPILE`
+  with the standard Dynamo splits for the indexer, MLA cache update and
+  attention, and disable `fuse_attn_quant` and `fuse_rope_kvcache_cat_mla`.
+- For DeepSeek V3.2, enable breakable graphs and set compilation mode to
+  `NONE`. The existing eager break uses the current metadata and valid rows
+  for the main KV update and mirror on each replay.
+
+The host scheduler, network reads and publication remain outside captured
+segments. Full capture and other model implementations are rejected. Validate
+the effective backend and replay behavior on the target GPU before deployment.
 
 ## QSA models
 
@@ -312,6 +404,9 @@ Indexer KV is transferred to its GPU cache group.
 
 ## Indexer KV offloading
 
+The native pinned path and the external offloader mode use the following
+indexer policy. Joint external manifests are described above.
+
 HiSparse does not keep a private CPU copy of indexer KV. The indexer remains a
 normal prefix-cacheable GPU cache group. `OffloadingConnector` stores and
 restores that group through the generic KV offloading path; HiSparse continues
@@ -346,21 +441,20 @@ HiSparseCoordinator                            HiSparseConnectorWorker
           │── HiSparsePageTransfer ────────────►│
           │                                     │ enqueue GPU-to-host copy
           │◄── enqueued transfer ID ────────────│
-          │ free device leases                  │
           │                                     │ copy reaches its event
           │◄── completed transfer ID ───────────│
+          │ free device leases after all reports│
           │ mark page host-synced               │
           │ release it if the request can       │
           │   read from host                    │
           │ free host lease; publish            │
 ```
 
-“Enqueued” means the copy has entered the worker stream. Stream ordering makes
-it safe to free the device leases, since later GPU work cannot overtake the
-copy, but the page is not yet host-synced. “Completed” means the worker has
-observed the copy's event; only then does the coordinator mark the page
-host-synced, release its device block once the request can read from host,
-publish the host page for prefix reuse and free its host lease. A host-write
+The enqueue report establishes the expected worker count. The coordinator
+keeps the device leases until that count is known and all completions have
+arrived. It then marks a still-current write host-synced, releases the
+eligible device block, publishes eligible host pages and frees the host
+lease. A host-write
 event separately protects direct CPU readers from writes already queued on the
 accelerator.
 
@@ -452,6 +546,11 @@ leaves `supports_shared_host_pool` off until HIP orders copies behind them.
 | `HiSparseTransferCommand` | dataclass | opaque scheduler-to-worker work |
 
 ## Performance invariants
+
+These invariants describe the native pinned implementation. External storage
+keeps the scheduler and resolver contracts. Its host-mediated miss handling
+and device-only consistency check have separate costs. Measure them against
+the native path using identical residency and top-k traces.
 
 - Device hits bypass hot-LRU lookup and host copies inside the fused resolver.
 - Hot lookup, victim selection, and LRU updates stay on the GPU.

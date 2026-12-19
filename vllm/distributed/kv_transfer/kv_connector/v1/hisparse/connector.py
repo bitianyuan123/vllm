@@ -35,10 +35,13 @@ from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.external_prefix import PrefixLayout, PrefixPage, PrefixScheduler
 from vllm.v1.hisparse.external_source import source_store_config
+from vllm.v1.hisparse.graph_policy import requires_piecewise
 from vllm.v1.hisparse.layout import get_hisparse_steady_state_concurrency
+from vllm.v1.hisparse.source_config import uses_external_prefix
 from vllm.v1.hisparse.types import (
     HiSparseResidencyUpdate,
     HiSparseRowMirror,
@@ -113,6 +116,7 @@ class HiSparseConnectorScheduler:
         self.import_step_tokens = import_step_tokens
         self.requests: dict[str, Request] = {}
         self.external: PrefixScheduler | None = None
+        self.released_sources: set[int] | None = None
 
     def bind_coordinator(self, coordinator: HiSparseCoordinator) -> None:
         assert self.coordinator is None
@@ -201,8 +205,9 @@ class HiSparseConnectorScheduler:
         loads, saves, releases = (None, (), ())
         if self.external is not None:
             loads, saves = self.external.commands(self.requests, scheduled_requests)
-            releases = tuple(self.external.releases)
-            self.external.releases.clear()
+        if self.released_sources:
+            releases = tuple(self.released_sources)
+            self.released_sources.clear()
         return HiSparseConnectorMetadata(
             command,
             host_cow_copies,
@@ -251,6 +256,10 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
     """Join the scheduler coordinator to the worker's transfer engine."""
 
     @classmethod
+    def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
+        return requires_piecewise(extra_config)
+
+    @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str:
         return "BLHNC" if vllm_config.model_config.use_mla else "BLNHC"
 
@@ -263,6 +272,30 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         super().__init__(vllm_config, role, kv_cache_config)
         if kv_cache_config.hisparse_host_num_blocks is None:
             raise ValueError("HiSparseConnector requires a HiSparse host pool")
+        config = source_store_config(vllm_config)
+        joint_prefix = config is not None and uses_external_prefix(vllm_config)
+        if (
+            config is not None
+            and not joint_prefix
+            and vllm_config.cache_config.enable_prefix_caching
+        ):
+            from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+                get_offloading_group_ids,
+            )
+
+            groups = kv_cache_config.kv_cache_groups
+            hosts = [i for i, group in enumerate(groups) if group.host_resident]
+            indexers = get_offloading_group_ids(kv_cache_config)
+            if (
+                len(hosts) != 1
+                or not groups[hosts[0]].prefix_cacheable
+                or not indexers
+                or hosts[0] in indexers
+            ):
+                raise ValueError(
+                    "HiSparse offloader mode requires one prefix-cacheable "
+                    "host group and an indexer group."
+                )
         self.connector_scheduler: HiSparseConnectorScheduler | None = None
         self.connector_worker: HiSparseConnectorWorker | None = None
         if role == KVConnectorRole.SCHEDULER:
@@ -281,17 +314,15 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
                     else 0
                 ),
             )
-            config = source_store_config(vllm_config)
             if config is not None:
+                self.connector_scheduler.released_sources = set()
+            if joint_prefix:
                 from hisparse_onload import open_store
 
-                share_prefixes = vllm_config.cache_config.enable_prefix_caching
+                layout = PrefixLayout.from_config(vllm_config, kv_cache_config)
                 self.connector_scheduler.external = PrefixScheduler(
-                    open_store(
-                        config, require_prefix_candidate=share_prefixes, host_only=True
-                    ),
-                    PrefixLayout.from_config(vllm_config, kv_cache_config),
-                    enabled=share_prefixes,
+                    open_store(config, require_prefix_candidate=True, host_only=True),
+                    layout,
                 )
             max_model_len = vllm_config.model_config.max_model_len
             steady_concurrency = get_hisparse_steady_state_concurrency(
@@ -322,12 +353,14 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
             )
         )
 
-        if self.connector_scheduler.external is not None:
+        if self.connector_scheduler.released_sources is not None:
             coordinator = self.connector_scheduler.coordinator
+            assert coordinator is not None and coordinator.host_manager is not None
+            pool = coordinator.host_manager.block_pool
+            if not isinstance(pool, SharedEventQueueBlockPool):
+                raise ValueError("External HiSparse requires host block release events")
             coordinator.prompt_prefix_only = True
-            coordinator.host_manager.block_pool.released_sources = (
-                self.connector_scheduler.external.releases
-            )
+            pool.released_sources = self.connector_scheduler.released_sources
 
     @property
     def requires_kv_delivery(self) -> bool:
@@ -338,7 +371,8 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler.coordinator is not None
         external = self.connector_scheduler.external
         return (
-            bool(external and (external.releases or external.loads))
+            bool(self.connector_scheduler.released_sources)
+            or bool(external and external.loads)
             or self.connector_scheduler.coordinator.has_pending_work()
         )
 
@@ -445,6 +479,13 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         external = self.connector_scheduler.external
         return external.match(request, num_computed_tokens) if external else (0, False)
+
+    def get_loaded_kv_cache_group_ids(self, request: Request) -> tuple[int, ...]:
+        assert self.connector_scheduler is not None
+        external = self.connector_scheduler.external
+        if external is None:
+            return ()
+        return external.layout.source_id, external.layout.index_id
 
     def get_transfer_results(
         self, finished_req_ids: set[str]

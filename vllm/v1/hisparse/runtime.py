@@ -26,10 +26,11 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.external_source import (
-    SourceLayer,
-    TransferGuard,
+    PageSourcePool,
     source_store_config,
 )
+from vllm.v1.hisparse.plan_export import MissRows, check_host_io
+from vllm.v1.hisparse.source import HiSparseSource
 from vllm.v1.hisparse.types import HiSparseResidencyUpdate
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
@@ -276,28 +277,14 @@ class HiSparseHostPool:
         self.registered: torch.Tensor | None = None
         self.shared_region: SharedOffloadRegion | None = None
         self.pinned: list[torch.Tensor] = []
-        self.external_transfer = None
-        self.external_guard = None
-        config = source_store_config(vllm_config)
-        if config is not None:
-            if not current_platform.is_cuda():
-                raise ValueError("DataSystem HiSparse requires a CUDA worker")
-            from hisparse_onload import PageTransfer, open_store
-
-            self.external_transfer = PageTransfer(
-                open_store(
-                    config,
-                    require_prefix_candidate=vllm_config.cache_config.enable_prefix_caching,
-                )
-            )
-            self.external_guard = TransferGuard()
+        self.source_pool = PageSourcePool.open(vllm_config)
 
     def allocate(self, size: int) -> torch.Tensor:
         if self.backing is not None:
             assert self.backing.numel() == size, "HiSparse host pool size changed."
             return self.backing
         config = self.kv_cache_config
-        if self.external_transfer is not None:
+        if self.source_pool is not None:
             self.backing = torch.empty(size, dtype=torch.int8, device="meta")
             self.registered = self.backing
         elif config.hisparse_shared_host_pool:
@@ -347,9 +334,8 @@ def get_hisparse_host_pool(
 def drop_hisparse_host_pool(vllm_config: VllmConfig) -> None:
     pool = _host_pools.get(vllm_config.instance_id)
     if pool is not None:
-        cache = getattr(pool.external_transfer, "host_cache", None)
-        if cache is not None:
-            cache.close()
+        if pool.source_pool is not None:
+            pool.source_pool.close()
         del _host_pools[vllm_config.instance_id]
 
 
@@ -677,6 +663,18 @@ class _SharedTopKState:
         self.swap_counts = torch.empty(max_rows, dtype=torch.int32, device=device)
         self.valid_topk_counts = torch.empty(max_rows, dtype=torch.int32, device=device)
 
+        self.external_storage: torch.Tensor | None = None
+
+    def bind_external_storage(self) -> None:
+        if self.external_storage is not None:
+            return
+        batch, k = self.swap_host_physical_rows.shape
+        self.external_storage = self.swap_counts.new_empty((batch, 2 * k + 1))
+        rows = MissRows.bind(self.external_storage)
+        self.swap_host_physical_rows = rows.source
+        self.swap_device_physical_rows = rows.destination
+        self.swap_counts = rows.counts
+
 
 def _create_shared_topk_state(
     device: torch.device, max_rows: int, top_k: int
@@ -800,7 +798,7 @@ class HiSparseRuntime:
 
     def _reset_binding_state(self) -> None:
         self.cache_ops: Any = None
-        self.external_source: SourceLayer | None = None
+        self.external_source: HiSparseSource | None = None
         self.host_pool: HiSparseHostPool | None = None
         self.request_state_indices: torch.Tensor | None = None
         self.device_group_index = -1
@@ -870,6 +868,7 @@ class HiSparseRuntime:
         # Host-resident pool: the cache itself is the only full-size store;
         # every allocated slot is written before the indexer can select it.
         if self.external_source is not None:
+            self.index_group.shared_topk.bind_external_storage()
             rows = kv_cache.numel() // self.row_width
             self._host_cache = torch.empty(
                 (1, self.row_width), dtype=self.kv_dtype, device="cpu"
@@ -1026,14 +1025,20 @@ class HiSparseRuntime:
             if attention_indices_out is None
             else attention_indices_out
         )
-        swap_host_physical_rows = shared.swap_host_physical_rows[shared_rows]
-        swap_device_physical_rows = shared.swap_device_physical_rows[shared_rows]
-        swap_counts = shared.swap_counts[shared_rows]
-
         if self.external_source is not None:
-            group.external_plans.setdefault(_ubatch_key(), {}).pop(
-                (shared_rows.start, shared_rows.stop), None
-            )
+            check_host_io(topk_indices)
+            assert shared.external_storage is not None
+            plan = MissRows.bind(shared.external_storage[shared_rows])
+            group.external_plans.setdefault(_ubatch_key(), {})[
+                shared_rows.start, shared_rows.stop
+            ] = plan
+            swap_host_physical_rows = plan.source
+            swap_device_physical_rows = plan.destination
+            swap_counts = plan.counts
+        else:
+            swap_host_physical_rows = shared.swap_host_physical_rows[shared_rows]
+            swap_device_physical_rows = shared.swap_device_physical_rows[shared_rows]
+            swap_counts = shared.swap_counts[shared_rows]
         # Rows past num_valid_rows and rows without request state come out as
         # -1 so the attention kernel masks them.
         self.cache_ops.hisparse_resolve_residency(
@@ -1064,6 +1069,18 @@ class HiSparseRuntime:
             num_valid_rows,
         )
 
+        if (
+            self.external_source is not None
+            and device_handle is not None
+            and device_handle.block_table is not None
+            and device_handle.view is not None
+            and device_handle.all_context_pages_on_device
+            and self.external_source.try_device_only(swap_counts)
+        ):
+            group.external_plans[_ubatch_key()][
+                shared_rows.start, shared_rows.stop
+            ] = []
+
     def _swap_rows(
         self, shared_rows: slice, req_id_per_token: torch.Tensor, first_request: int
     ) -> None:
@@ -1073,18 +1090,10 @@ class HiSparseRuntime:
             try:
                 plans = self.index_group.external_plans[_ubatch_key()]
                 key = shared_rows.start, shared_rows.stop
-                if key not in plans:
-                    plans[key] = self.external_source.compact_pairs(
-                        shared.swap_host_physical_rows[shared_rows],
-                        shared.swap_device_physical_rows[shared_rows],
-                        shared.swap_counts[shared_rows],
-                        req_id_per_token=(
-                            req_id_per_token
-                            if getattr(
-                                self.external_source.public, "request_affinity", False
-                            )
-                            else None
-                        ),
+                if isinstance(plans[key], MissRows):
+                    plans[key] = self.external_source.prepare_misses(
+                        plans[key],
+                        req_id_per_token=req_id_per_token,
                         state_indices=(
                             self.request_state_indices[first_request:]
                             if self.request_state_indices is not None
@@ -1093,7 +1102,7 @@ class HiSparseRuntime:
                     )
                 self.external_source.gather(hot.cache, plans[key])
             except Exception:
-                if self.external_source.guard.error is None:
+                if not self.external_source.poisoned:
                     self.index_group.device_global_indices.fill_(-1)
                 raise
             return
@@ -1316,6 +1325,10 @@ class HiSparseCacheHandle:
         self.clear_forward_state()
         self.mirror_slot_mapping: torch.Tensor | None = None
         self.submit_layer_mirror: Callable[[], None] | None = None
+
+    @property
+    def requires_eager_kv_update(self) -> bool:
+        return self.runtime.external_source is not None
 
     @property
     def forward(self) -> HiSparseForwardState:

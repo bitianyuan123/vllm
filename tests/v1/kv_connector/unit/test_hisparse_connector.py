@@ -184,7 +184,9 @@ def test_scheduler_resolves_pages_without_loading_worker_rh2d_provider(
     )
     assert scheduler.matched_pages(["prefix", "missing"]) == 1
     assert scheduler.store.rh2d_mode == "staged"
-    assert source_store_config(config)["rh2d_mode"] == "required"
+    settings = source_store_config(config)
+    assert settings is not None
+    assert settings["rh2d_mode"] == "required"
 
 
 def test_last_single_token_prefill_chunk_schedules_only_a_complete_prefix():
@@ -683,9 +685,11 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
 
 
 @pytest.mark.parametrize("shared", [True, False])
-@pytest.mark.parametrize("num_tokens", [0, 4])
+@pytest.mark.parametrize(
+    ("num_tokens", "selected"), [(0, False), (4, False), (4, True)]
+)
 def test_zero_token_step_holds_tp_ranks_after_host_write_wait(
-    monkeypatch, shared, num_tokens
+    monkeypatch, shared, num_tokens, selected
 ):
     """Steps without tokens hold every TP rank after its shared event wait."""
     calls: list[tuple[str, object]] = []
@@ -704,8 +708,9 @@ def test_zero_token_step_holds_tp_ranks_after_host_write_wait(
     worker._slot_mapping_staging = None
     worker.cache_handles = []
     worker._pending_invalid_block_ids = []
+    stage_mapping = MagicMock()
+    monkeypatch.setattr(worker, "_stage_row_mirror_mapping", stage_mapping)
     for name in (
-        "_stage_row_mirror_mapping",
         "_finish_previous_step",
         "_release_completed_dma_descriptors",
         "_set_row_mirrors",
@@ -716,12 +721,17 @@ def test_zero_token_step_holds_tp_ranks_after_host_write_wait(
     ):
         setattr(worker, name, MagicMock())
 
+    candidates = {"request": (HiSparseRowMirror((16,), 32, 4),)}
     worker.start_step(
-        HiSparseConnectorMetadata(None, (), (), {}, True, {}),
+        HiSparseConnectorMetadata(None, (), (), candidates, True, {}),
         None,
-        [],
+        ["request"] if selected else [],
         num_tokens=num_tokens,
     )
+    if selected:
+        stage_mapping.assert_called_once_with(num_tokens)
+    else:
+        stage_mapping.assert_not_called()
 
     expected = [("wait", worker.host_write_events[1])]
     if shared and not num_tokens:
@@ -975,7 +985,9 @@ def test_datasystem_multipage_scheduler_to_first_sparse_read(record_property):
         connector.connector_scheduler.external = PrefixScheduler(store, layout)
         connector.bind_kv_cache_manager(manager)
         matched, async_load = connector.get_num_new_matched_tokens(request, 0)
-        assert (matched, async_load) == (3 * rows, True)
+        assert matched is not None
+        assert matched == 3 * rows and async_load
+        assert connector.get_loaded_kv_cache_group_ids(request) == (0, 1)
         assert (
             manager.allocate_slots(
                 request,
@@ -988,6 +1000,8 @@ def test_datasystem_multipage_scheduler_to_first_sparse_read(record_property):
         allocated = manager.get_blocks(request.request_id)
         connector.update_state_after_alloc(request, allocated, matched)
         metadata = connector.build_connector_meta(SchedulerOutput.make_empty())
+        assert isinstance(metadata, HiSparseConnectorMetadata)
+        assert metadata.prefix_loads is not None
         imports = metadata.prefix_loads[request.request_id]
         assert [page.key for page in imports] == list(keys[:3])
         sources, indexers, *_ = allocated.get_block_ids()

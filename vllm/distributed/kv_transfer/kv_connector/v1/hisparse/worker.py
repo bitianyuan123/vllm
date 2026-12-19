@@ -29,7 +29,7 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
 from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.binding import get_kv_sharing_readers
-from vllm.v1.hisparse.external_prefix import PrefixLayout, PrefixWorker
+from vllm.v1.hisparse.external_prefix import PrefixWorker
 from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
@@ -51,6 +51,8 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
         HiSparseConnectorMetadata,
     )
+    from vllm.v1.hisparse.external_source import PageSourcePool
+    from vllm.v1.hisparse.source import HiSparseSource
     from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 
@@ -235,7 +237,7 @@ class HiSparseConnectorWorker:
     """Own HiSparse host/hot state and execute its worker-side transfers."""
 
     prefix: PrefixWorker | None = None
-    external_sources = ()
+    external_sources: tuple[HiSparseSource, ...] = ()
     _in_step = False
     kv_sharing_handles: tuple[HiSparseCacheHandle, ...] = ()
 
@@ -297,16 +299,14 @@ class HiSparseConnectorWorker:
                 is_host_writer=is_host_writer,
                 host_leader_rank=host_leader_rank,
             )
+            self.prefix = None
             if self.external_sources:
-                layout = PrefixLayout.from_config(
-                    self.vllm_config, self.kv_cache_config
-                )
-                self.prefix = PrefixWorker(
-                    layout,
-                    host_pool.external_transfer,
+                self.prefix = PrefixWorker.bind_if_joint(
+                    self.vllm_config,
+                    self.kv_cache_config,
+                    self._source_pool.transfer,
                     dict(zip(cache_layer_names, self.external_sources, strict=True)),
-                    {name: kv_caches[name] for name in layout.indexers},
-                    self.kv_cache_config.num_blocks,
+                    kv_caches,
                 )
         except Exception:
             release_pinned_state(
@@ -444,6 +444,12 @@ class HiSparseConnectorWorker:
             self.invalidate_blocks(self._pending_invalid_block_ids, indices)
             self._pending_invalid_block_ids.clear()
 
+    @property
+    def _source_pool(self) -> PageSourcePool:
+        pool = self.cache_handles[0].runtime.host_pool
+        assert pool is not None and pool.source_pool is not None
+        return pool.source_pool
+
     def _init_dma(self) -> None:
         host_caches = tuple(cache.runtime.host_cache for cache in self.cache_handles)
         device_caches = []
@@ -452,12 +458,15 @@ class HiSparseConnectorWorker:
             device_caches.append(cache.view.cache)
         self.host_caches = host_caches
         self.device_caches = tuple(device_caches)
-        self.external_sources = (
-            tuple(handle.runtime.external_source for handle in self.cache_handles)
-            if getattr(self.cache_handles[0].runtime, "external_source", None)
-            is not None
-            else ()
+        self.external_sources = tuple(
+            source
+            for handle in self.cache_handles
+            if (source := getattr(handle.runtime, "external_source", None)) is not None
         )
+        if self.external_sources and len(self.external_sources) != len(
+            self.cache_handles
+        ):
+            raise ValueError("HiSparse cannot mix pinned and external layers")
 
         for device_cache, host_cache in zip(device_caches, host_caches):
             row_bytes = device_cache.shape[-1] * device_cache.element_size()
@@ -481,9 +490,15 @@ class HiSparseConnectorWorker:
         request_ids: list[str] | None = None,
         num_tokens: int = 0,
     ) -> None:
-        if self.prefix is not None:
-            self.prefix.guard.check()
-        self._stage_row_mirror_mapping(num_tokens)
+        if self.prefix is None and (metadata.prefix_loads or metadata.prefix_saves):
+            raise RuntimeError("HiSparse worker cannot execute joint prefix commands")
+        if self.external_sources:
+            self._source_pool.check()
+        elif metadata.released_sources:
+            raise RuntimeError("HiSparse worker has no external source to recycle")
+        mirrors = _flatten_row_mirrors(metadata.row_mirrors, request_ids)
+        if mirrors:
+            self._stage_row_mirror_mapping(num_tokens)
         self._finish_previous_step()
         previous_host_write_event = self.host_write_event
         self.host_write_event = self.host_write_events[self._next_host_write_event]
@@ -495,7 +510,6 @@ class HiSparseConnectorWorker:
             get_tp_group().barrier()
         self._release_completed_dma_descriptors()
         self._dma_submitted = False
-        mirrors = _flatten_row_mirrors(metadata.row_mirrors, request_ids)
         if self._slot_mapping_staging is not None:
             self._slot_mapping_staging.candidates = mirrors
         self._set_row_mirrors(mirrors)
@@ -505,11 +519,8 @@ class HiSparseConnectorWorker:
             handle.all_context_pages_on_device = metadata.all_context_pages_on_device
         for handle in self.kv_sharing_handles:
             handle.all_context_pages_on_device = metadata.all_context_pages_on_device
-        if self.prefix is not None:
-            for source in self.external_sources:
-                source.retry_releases()
-                for block in metadata.released_sources:
-                    source.release(block)
+        if self.external_sources:
+            self._release_source_blocks(metadata.released_sources)
         self._copy_host_blocks(metadata.host_cow_copies, previous_host_write_event)
         if self.prefix is not None:
             for req_id in metadata.finished_prefix_requests:
@@ -536,6 +547,12 @@ class HiSparseConnectorWorker:
                 request_ids,
                 request_state_indices,
             )
+
+    def _release_source_blocks(self, block_ids: tuple[int, ...]) -> None:
+        for source in self.external_sources:
+            source.retry_releases()
+            for block in block_ids:
+                source.release(block)
 
     def _clear_forward_mirror_state(self) -> None:
         self._per_layer_mirrored.clear()
@@ -663,11 +680,10 @@ class HiSparseConnectorWorker:
             and not self._metrics_pending
             and not self.backend.is_current_stream_capturing()
         ):
-            if self.prefix is not None and self.prefix.transfer.profile:
-                logger.info(
-                    "HiSparse DataSystem transfer counters %s",
-                    self.prefix.transfer.stats(),
-                )
+            if self.external_sources:
+                metrics = self._source_pool.stats()
+                if metrics is not None:
+                    logger.info("HiSparse source transfer counters %s", metrics)
             compute_stream = torch.accelerator.current_stream()
             for runtime in self.leader_runtimes:
                 group = runtime.index_group
@@ -1145,4 +1161,6 @@ class HiSparseConnectorWorker:
         for cache in self.cache_handles:
             cache.unbind_cache()
         drop_hisparse_host_pool(self.vllm_config)
+        self.prefix = None
+        self.external_sources = ()
         self._initialized = False

@@ -125,6 +125,33 @@ class DeepseekV32Indexer(nn.Module):
         fuse_indexer_wk_weights_proj(self)
 
 
+def _hisparse_replay_rows(
+    kv_c: torch.Tensor | None,
+    k_pe: torch.Tensor | None,
+    slots: torch.Tensor | None,
+    output: torch.Tensor,
+    num_actual: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    if num_actual == 0:
+        output.zero_()
+        return None
+    if (
+        kv_c is None
+        or k_pe is None
+        or slots is None
+        or slots.ndim != 1
+        or num_actual < 0
+        or num_actual
+        > min(kv_c.shape[0], k_pe.shape[0], slots.numel(), output.shape[0])
+    ):
+        raise RuntimeError("Invalid HiSparse rows or slot mapping on V3.2 replay.")
+    if num_actual < output.shape[0]:
+        output[num_actual:].zero_()
+    if num_actual == kv_c.shape[0] == k_pe.shape[0] == slots.numel():
+        return kv_c, k_pe, slots
+    return kv_c[:num_actual], k_pe[:num_actual], slots[:num_actual]
+
+
 class DeepseekV32Attention(MLAAttention):
     indexer: "DeepseekV32Indexer | None"
     indexer_cls: "type[DeepseekV32Indexer]" = DeepseekV32Indexer
@@ -410,7 +437,13 @@ class DeepseekV32Attention(MLAAttention):
         )
         hisparse_cache = self.hisparse_cache
         layer_attn_metadata, _, _, _ = get_attention_context(self.layer_name)
-        self.impl.prepare_for_batch(layer_attn_metadata)
+        defer_hisparse_update = (
+            hisparse_cache is not None
+            and forward_context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+            and hisparse_cache.requires_eager_kv_update
+        )
+        if not defer_hisparse_update:
+            self.impl.prepare_for_batch(layer_attn_metadata)
 
         prepare_mqa_query = sequence_parallel or self._should_prepare_mqa_query(
             layer_attn_metadata, forward_context.cudagraph_runtime_mode
@@ -481,7 +514,11 @@ class DeepseekV32Attention(MLAAttention):
             index_k_out=index_k_out,
         )
 
-        if hisparse_cache is not None and mla_slot is not None:
+        if (
+            hisparse_cache is not None
+            and mla_slot is not None
+            and not defer_hisparse_update
+        ):
             self.update_kv_cache(
                 kv_c_out,
                 k_pe_out,
@@ -539,6 +576,7 @@ class DeepseekV32Attention(MLAAttention):
             mqa_q,
             output,
             self.layer_name,
+            defer_hisparse_update,
         )
         return self.o_proj(output)[0]
 
@@ -559,6 +597,7 @@ class DeepseekV32Attention(MLAAttention):
         mqa_q: torch.Tensor,
         output: torch.Tensor,
         layer_name: str,
+        defer_hisparse_update: bool = False,
     ) -> None:
         attn_metadata, _, kv_cache, layer_slot_mapping = get_attention_context(
             self.layer_name
@@ -615,6 +654,27 @@ class DeepseekV32Attention(MLAAttention):
             return
         attn_metadata = cast("MLACommonMetadata", attn_metadata)
         self.impl.prepare_for_batch(attn_metadata)
+
+        if defer_hisparse_update:
+            # Only the graph-owned tensors cross the break. The slot mapping
+            # and actual row count belong to this replay, not the capture batch.
+            assert self.hisparse_cache is not None
+            replay_rows = _hisparse_replay_rows(
+                kv_c, k_pe, layer_slot_mapping, output, attn_metadata.num_actual_tokens
+            )
+            if replay_rows is None:
+                return
+            rows, rope, slots = replay_rows
+            self.update_kv_cache(
+                rows,
+                rope,
+                kv_cache,
+                slots,
+                attn_metadata,
+                self.kv_cache_dtype,
+                self._k_scale,
+            )
+            self.hisparse_cache.finish_kv_update()
 
         if self.use_pcp:
             assert kv_c is not None and k_pe is not None

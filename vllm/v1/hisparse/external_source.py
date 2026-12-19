@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Page-backed source rows for the eager HiSparse worker."""
+"""Page-backed source rows for the HiSparse worker."""
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import count
@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import torch
+
+from vllm.v1.hisparse.plan_export import HostPlanExporter, MissRows, check_host_io
 
 if TYPE_CHECKING:
     from hisparse_onload import PageTransfer
@@ -23,39 +25,21 @@ if TYPE_CHECKING:
 
 
 def source_store_config(vllm_config: VllmConfig) -> dict[str, Any] | None:
-    transfer = getattr(vllm_config, "kv_transfer_config", None)
-    if transfer is None:
+    from vllm.v1.hisparse.graph_policy import validate_source_execution
+    from vllm.v1.hisparse.source_config import source_options
+
+    extra = source_options(getattr(vllm_config, "kv_transfer_config", None))
+    if extra is None:
         return None
-    extra = transfer.kv_connector_extra_config
-    if transfer.kv_connector == "MultiConnector" and any(
-        "hisparse_source_store" in child.get("kv_connector_extra_config", {})
-        for child in extra.get("connectors", ())
-    ):
-        raise ValueError(
-            "The DataSystem HiSparse source requires HiSparseConnector alone."
-        )
-    config = extra.get("hisparse_source_store")
-    if config is not None and not isinstance(config, dict):
-        raise ValueError(
-            "hisparse_source_store must be a DataSystem client configuration"
-        )
-    if config is not None and (
-        transfer.kv_connector != "HiSparseConnector"
-        or not vllm_config.model_config.enforce_eager
-        or not vllm_config.model_config.use_mla
-        or vllm_config.speculative_config is not None
-        or vllm_config.parallel_config.world_size != 1
-    ):
-        raise ValueError(
-            "The DataSystem source requires eager, single-rank MLA HiSparse "
-            "with speculative decoding disabled."
-        )
-    return config
+    validate_source_execution(vllm_config, extra)
+    return extra["hisparse_source_store"]
 
 
 class TransferGuard:
-    def __init__(self):
+    def __init__(self, exporter: HostPlanExporter | None = None):
         self.error = None
+        self.undrained: dict | None = None
+        self.exporter = exporter or HostPlanExporter()
 
     @cached_property
     def writes(self):
@@ -65,8 +49,10 @@ class TransferGuard:
 
     def check(self):
         if self.error is not None:
+            held = len(self.undrained) if self.undrained is not None else 0
             raise RuntimeError(
-                "HiSparse worker requires restart after failed DMA drain"
+                "HiSparse worker requires restart after failed DMA drain "
+                f"({held} pending page writes retained)"
             ) from self.error
 
     def poll_seals(self, *, drain=False):
@@ -127,6 +113,7 @@ class SourceLayer:
             raise IndexError(f"HiSparse source block {block} is out of range")
 
     def mirror(self, source, runs, stream=None):
+        check_host_io(source)
         self.guard.poll_seals()
         changes = defaultdict(dict)
         for src, dst, count_rows in runs:
@@ -190,10 +177,13 @@ class SourceLayer:
                     base_store=base.transfer.store if base else None,
                 )
                 if defer:
-                    options.update(tail_valid=valid, tail_exclusive=True, defer_seal=True)
+                    options.update(
+                        tail_valid=valid, tail_exclusive=True, defer_seal=True
+                    )
                 elif valid != self.full_mask and getattr(writer, "tail_pool", None):
                     options.update(
-                        tail_valid=valid, tail_exclusive=base is not None and base.users == 1
+                        tail_valid=valid,
+                        tail_exclusive=base is not None and base.users == 1,
                     )
                 yield block, writer, args, options
 
@@ -345,7 +335,11 @@ class SourceLayer:
     def gather(self, destination, pairs, stream=None, *, require_valid=True):
         from hisparse_onload.private_tail import PrivateTail
 
+        check_host_io(destination)
+        self.guard.check()
         self.guard.poll_seals()
+        if not pairs:
+            return
         by_page = defaultdict(list)
         destinations = {}
         padding = []
@@ -411,41 +405,98 @@ class SourceLayer:
         self, destination, source_rows, destination_rows, mask, *, require_valid=False
     ):
         # The null block is deliberately present in vLLM's prefill plan.
-        selected = mask.bool() & (source_rows >= self.page_rows)
-        pairs = torch.stack((source_rows, destination_rows), dim=-1)[selected]
+        pairs = self.guard.exporter.prefill(
+            source_rows, destination_rows, mask, page_rows=self.page_rows
+        )
         stream = (
             torch.cuda.current_stream(destination.device)
             if destination.is_cuda
             else None
         )
-        self.gather(destination, pairs.tolist(), stream, require_valid=require_valid)
+        self.gather(destination, pairs, stream, require_valid=require_valid)
 
-    @staticmethod
-    def compact_pairs(
-        source_rows,
-        destination_rows,
-        counts,
+    def try_device_only(self, counts: torch.Tensor) -> bool:
+        return self.guard.exporter.try_device_only(counts)
+
+    @property
+    def poisoned(self) -> bool:
+        return self.guard.error is not None
+
+    def prepare_misses(
+        self,
+        rows: MissRows,
         *,
-        req_id_per_token=None,
-        state_indices=None,
+        req_id_per_token,
+        state_indices,
     ):
-        columns = torch.arange(source_rows.shape[1], device=counts.device)
-        selected = (
-            (columns < counts[:, None]) & (source_rows >= 0) & (destination_rows >= 0)
+        return self.guard.exporter.decode(
+            rows,
+            requests=req_id_per_token
+            if getattr(self.public, "request_affinity", False)
+            else None,
+            states=state_indices,
         )
-        if req_id_per_token is None:
-            pairs = torch.stack((source_rows, destination_rows), dim=-1)
-            return pairs[selected].tolist()
-        # Gather slot identity only for actual misses. Padding may lack a request.
-        row, col = selected.nonzero(as_tuple=True)
-        batch_rows = req_id_per_token.index_select(0, row).long()
-        slots = state_indices.index_select(0, batch_rows)
-        pairs = torch.stack(
-            (source_rows[row, col], destination_rows[row, col], slots), dim=-1
-        )
-        return pairs.tolist()
 
     def gather_compact(self, destination, source_rows, destination_rows, counts):
-        self.gather(
-            destination, self.compact_pairs(source_rows, destination_rows, counts)
+        rows = MissRows(source_rows, destination_rows, counts)
+        self.gather(destination, self.guard.exporter.decode(rows))
+
+
+class PageSourcePool:
+    """One store connection, guard and plan scratch per worker."""
+
+    def __init__(self, transfer: PageTransfer, exporter: HostPlanExporter):
+        self.transfer = transfer
+        self.guard = TransferGuard(exporter)
+        if transfer.profile:
+            exporter.counters = Counter()
+
+    def check(self):
+        self.guard.check()
+
+    def stats(self):
+        if not self.transfer.profile:
+            return None
+        return {
+            **self.transfer.stats(),
+            "resolver": dict(self.guard.exporter.counters or {}),
+        }
+
+    @classmethod
+    def open(cls, config: VllmConfig) -> PageSourcePool | None:
+        from vllm.v1.hisparse.source_config import source_options, uses_external_prefix
+
+        settings = source_store_config(config)
+        if settings is None:
+            return None
+        from vllm.platforms import current_platform
+
+        if not current_platform.is_cuda():
+            raise ValueError("External HiSparse requires a CUDA worker")
+        from hisparse_onload import PageTransfer, open_store
+
+        options = source_options(config.kv_transfer_config)
+        assert options is not None
+        exporter = HostPlanExporter(
+            options.get("hisparse_plan_export", "auto"),
+            device_fast_path=options.get("hisparse_device_fast_path", True),
         )
+        store = open_store(
+            settings, require_prefix_candidate=uses_external_prefix(config)
+        )
+        return cls(PageTransfer(store), exporter)
+
+    def bind_layer(self, host_cache: torch.Tensor) -> SourceLayer:
+        blocks, rows, width = host_cache.shape
+        return SourceLayer(
+            self.transfer,
+            rows,
+            width * host_cache.element_size(),
+            blocks,
+            guard=self.guard,
+        )
+
+    def close(self):
+        cache = getattr(self.transfer, "host_cache", None)
+        if cache is not None:
+            cache.close()

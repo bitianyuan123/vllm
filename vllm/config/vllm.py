@@ -2232,21 +2232,14 @@ class VllmConfig:
         ):
             self.attention_config.hisparse_config = HiSparseConfig()
 
+        from vllm.v1.hisparse.source_config import (
+            uses_external_prefix,
+            validate_source_topology,
+        )
+
+        if self.kv_transfer_config is not None:
+            validate_source_topology(self)
         if self.attention_config.hisparse_config is not None:
-            if (
-                not self.attention_config.hisparse_config.eager_host_mirror
-                and self.cache_config.enable_prefix_caching
-                and self.kv_transfer_config is not None
-                and self.kv_transfer_config.kv_connector == "HiSparseConnector"
-                and self.kv_transfer_config.kv_connector_extra_config.get(
-                    "hisparse_source_store"
-                )
-                is not None
-            ):
-                raise ValueError(
-                    "HiSparse external prefix caching requires eager_host_mirror=True "
-                    "so a one-token prefill chunk is mirrored before publication."
-                )
             if current_platform.get_hisparse_backend_cls() is None:
                 raise ValueError("The current platform does not support HiSparse.")
             if self.parallel_config.pipeline_parallel_size > 1:
@@ -2615,6 +2608,7 @@ class VllmConfig:
             and self.kv_transfer_config is not None
             and not self.kv_transfer_config.has_connector("OffloadingConnector")
             and not self.kv_transfer_config.has_connector("MooncakeStoreConnector")
+            and not uses_external_prefix(self)
         ):
             logger.warning(
                 "HiSparse is running with prefix caching but nothing offloads "
