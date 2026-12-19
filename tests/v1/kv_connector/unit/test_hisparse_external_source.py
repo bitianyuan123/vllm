@@ -643,6 +643,35 @@ class TestExternalSource(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "partially written"):
             source.share(2, "incomplete")
 
+    @patch.dict(
+        os.environ, HISPARSE_PRIVATE_TAIL_BYTES="128", HISPARSE_ASYNC_SEAL_DEPTH="2"
+    )
+    def test_existing_prefix_waits_for_chunked_tail_seal(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.private_tail import PrivateTail
+        from hisparse_onload.testing import fixture_store
+
+        tx = PageTransfer(fixture_store(1024))
+        layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("index",)), "test")
+        index = torch.ones((3, 16), dtype=torch.uint8)
+        for req_id, value in (("first", 1), ("same", 1), ("different", 2)):
+            source = self.layer(tx)
+            rows = torch.full((3, 4, 16), value, dtype=torch.uint8)
+            if req_id == "first":
+                source.mirror(rows, [(4, 4, 4)])
+            else:
+                source.mirror(rows, [(4, 4, 3)])
+                source.mirror(rows, [(7, 7, 1)])
+                self.assertIsInstance(source.pages[1].ref, PrivateTail)
+                self.assertTrue(source.pages[1].ref.complete)
+            worker = PrefixWorker(layout, tx, {"kv": source}, {"index": index}, 3)
+            worker.pending = (PrefixPage("shared", (1,), (1,), req_id, 0),)
+            worker.flush()
+            self.assertNotIsInstance(source.pages[1].ref, PrivateTail)
+            self.assertEqual(source.pages[1].owner is None, value == 1)
+            self.assertEqual(worker.verified_pages[req_id], 1 if value == 1 else None)
+            self.assertEqual(tx.store.window_used, 0)
+
     def test_second_producer_keeps_its_own_computed_rows(self):
         layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("index",)), "test")
         key = uuid4().hex

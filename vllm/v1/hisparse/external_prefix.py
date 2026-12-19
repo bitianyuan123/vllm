@@ -327,6 +327,7 @@ class PrefixWorker:
 
     def _matches_local(self, page, shards):
         from hisparse_onload import write_blocks
+        from hisparse_onload.private_tail import PrivateTail
 
         if shards.keys() != self.layout.shards:
             return False
@@ -335,11 +336,11 @@ class PrefixWorker:
             for i, block in enumerate(page.source_blocks):
                 local = source.pages.get(block)
                 ref = shards[f"source/{name}/{i}"]
-                if (
-                    local is None
-                    or local.valid != source.full_mask
-                    or (ref.digest, ref.size) != (local.ref.digest, local.ref.size)
-                ):
+                if local is None or local.valid != source.full_mask:
+                    return False
+                if isinstance(local.ref, PrivateTail):
+                    source.guard.poll_seals(drain=True)
+                if (ref.digest, ref.size) != (local.ref.digest, local.ref.size):
                     return False
         for name in self.layout.indexers:
             for i, block in enumerate(page.index_blocks):
