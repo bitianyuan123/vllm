@@ -352,6 +352,24 @@ class TestExternalSource(unittest.TestCase):
         self.assertEqual(dst[0, :, 0].tolist(), [2, 255, 1, 255])
         self.assertEqual(transfer.store.window_used, 0)
 
+    def test_staged_cache_retires_only_after_final_page_alias(self):
+        from hisparse_onload import PageTransfer
+
+        with patch.dict(os.environ, HISPARSE_STAGED_CACHE_BYTES="64"):
+            transfer = PageTransfer(self.connect(), profile=True)
+        source = self.layer(transfer)
+        rows = torch.arange(64, dtype=torch.uint8).view(1, 4, 16)
+        source.mirror(rows, [(0, 4, 4)])
+        source.clone([(1, 2)])
+        dst = torch.zeros_like(rows)
+        source.gather(dst, [(5, 0)])
+        source.release(1)
+        source.gather(dst, [(9, 1)])
+        self.assertTrue(torch.equal(dst[0, 1], rows[0, 1]))
+        self.assertEqual(transfer.stats()["read_staged_cache_hits"], 1)
+        source.release(2)
+        self.assertEqual(transfer.stats()["read_staged_cache_used_bytes"], 0)
+
     def test_resident_private_cache_survives_reread_and_retires_with_page(self):
         from hisparse_onload import PageTransfer
         from hisparse_onload.host_cache import HostPageCache

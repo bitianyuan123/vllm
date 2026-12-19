@@ -236,8 +236,9 @@ class SourceLayer:
             if page.owner is not None:
                 if not drained and getattr(page.ref, "complete", False):
                     self.guard.poll_seals(drain=True)
-                if getattr(page.transfer, "host_cache", None) is not None:
-                    page.transfer.discard_host_cache()
+                discard_cache = getattr(page.transfer, "discard_host_cache", None)
+                if discard_cache is not None:
+                    discard_cache()
                 page.owner.close()
             else:
                 page.binding.drop()
