@@ -636,6 +636,23 @@ class TestExternalSource(unittest.TestCase):
                 ):
                     resolve([7, 31], [1, 0, 1, -1], resident=True)
 
+    def test_source_pool_drains_transport_and_legacy_cache(self):
+        from vllm.v1.hisparse.external_source import PageSourcePool
+        from vllm.v1.hisparse.plan_export import HostPlanExporter
+
+        for reads in (False, True):
+            cache = Mock()
+            transfer = SimpleNamespace(host_cache=cache, profile=False)
+            if reads:
+                transfer.close_reads = Mock()
+            pool = PageSourcePool(transfer, HostPlanExporter("packed"))
+            pool.close()
+            if reads:
+                transfer.close_reads.assert_called_once_with()
+                cache.close.assert_not_called()
+            else:
+                cache.close.assert_called_once_with()
+
     def test_source_pool_shares_guard_but_not_layer_mappings(self):
         from vllm.v1.hisparse.external_source import PageSourcePool
         from vllm.v1.hisparse.plan_export import HostPlanExporter

@@ -502,6 +502,10 @@ class PageSourcePool:
         )
 
     def close(self):
+        close_reads = getattr(self.transfer, "close_reads", None)
+        if close_reads is not None:
+            close_reads()
+            return
         cache = getattr(self.transfer, "host_cache", None)
         if cache is not None:
             cache.close()
