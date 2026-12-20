@@ -39,6 +39,7 @@ class TransferGuard:
     def __init__(self, exporter: HostPlanExporter | None = None):
         self.error = None
         self.undrained: dict | None = None
+        self.prefix_releases: list[PrefixBinding] = []
         self.exporter = exporter or HostPlanExporter()
 
     @cached_property
@@ -231,6 +232,9 @@ class SourceLayer:
             self.retry_releases()
 
     def retry_releases(self, *, drained=False):
+        while self.guard.prefix_releases:
+            self.guard.prefix_releases[-1].drop()
+            self.guard.prefix_releases.pop()
         while self.retired:
             page = self.retired[-1]
             if page.owner is not None:

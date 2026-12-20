@@ -971,6 +971,126 @@ class TestExternalSource(unittest.TestCase):
                 worker.load(fresh)
             self.assertEqual(worker.drain(), (set(), set()))
 
+    def _lease_worker(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.testing import NativeKVFixture, fixture_store
+
+        client = NativeKVFixture()
+        store = fixture_store(4096, client=client)
+        with patch.dict(os.environ, HISPARSE_STAGED_LEASE_BYTES="1024"):
+            transfer = PageTransfer(store, profile=True)
+        layer = self.layer(transfer)
+        layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("index",)), "test")
+        index = torch.empty((8, 16), dtype=torch.uint8)
+        worker = PrefixWorker(layout, transfer, {"kv": layer}, {"index": index}, 8)
+        for key in ("a", "b"):
+            shards = {
+                "source/kv/0": store.put(key + "-source", bytes(range(64))),
+                "index/index/0": store.put(key + "-index", bytes(range(16))),
+            }
+            store.publish_manifest(key, shards, op_id=key + "-publish")
+        return worker, layer, client
+
+    def test_prefix_lease_lifetime_spans_aliases_and_independent_bindings(self):
+        worker, layer, client = self._lease_worker()
+        store = worker.transfer.store
+        worker.load(
+            {
+                req: (PrefixPage(key, (i,), (i,), req, 0),)
+                for i, key, req in [(1, "a", "one"), (2, "a", "two"), (3, "b", "other")]
+            }
+        )
+        output = torch.zeros((1, 4, 16), dtype=torch.uint8)
+        layer.gather(output, [(4, 0), (8, 1), (12, 2)])
+        self.assertEqual(store.window_used, 160)
+        layer.clone([(1, 4)])
+        layer.release(1)
+        layer.release(2)
+        self.assertEqual(store.window_used, 160)
+        layer.release(4)
+        self.assertEqual(store.window_used, 80)
+        with patch.object(client, "get_read_only_buffers", side_effect=AssertionError):
+            layer.gather(output, [(13, 3)])
+        self.assertEqual(output[0, 3].tolist(), list(range(16, 32)))
+        layer.release(3)
+        self.assertEqual(store.window_used, 0)
+        self.assertFalse(any(client.refcounts.values()))
+        self.assertTrue(all(store.resolve(["a", "b"])))
+
+    def test_prefix_lease_last_worker_only_and_failed_cache_detach(self):
+        worker, layer, client = self._lease_worker()
+        tx = worker.transfer
+        peer_layer = self.layer(tx)
+        peer = PrefixWorker(worker.layout, tx, {"kv": peer_layer}, worker.indexers, 8)
+        worker.load({"one": (PrefixPage("a", (1,), (1,), "one", 0),)})
+        peer.load({"two": (PrefixPage("a", (2,), (2,), "two", 0),)})
+        layer.release(1)
+        self.assertEqual(tx.store.window_used, 16)
+        with (
+            patch.object(tx.lease_cache, "clear", side_effect=RuntimeError("busy")),
+            self.assertRaisesRegex(RuntimeError, "busy"),
+        ):
+            peer_layer.release(2)
+        self.assertEqual(sum(client.refcounts.values()), 2)
+        self.assertEqual(tx.store.window_used, 16)
+        peer_layer.retry_releases()
+        self.assertEqual(tx.store.window_used, 0)
+        self.assertFalse(any(client.refcounts.values()))
+        self.assertFalse(tx._binding_users)
+
+    def test_prefix_lease_retry_keeps_new_retain_after_partial_release(self):
+        from hisparse_onload.testing import load_test_sdk
+
+        worker, layer, client = self._lease_worker()
+        worker.load({"first": (PrefixPage("a", (1,), (1,), "first", 0),)})
+        store = worker.transfer.store
+        self.assertEqual(store.window_used, 16)
+        decrease = client.decrease_refs
+
+        def fail_one(keys):
+            self.assertEqual(store.window_used, 0)
+            decrease(keys[:1])
+            return keys[1:]
+
+        with (
+            patch.object(client, "decrease_refs", side_effect=fail_one),
+            self.assertRaises(load_test_sdk().IncompleteRelease),
+        ):
+            layer.release(1)
+        self.assertEqual(layer.retired[-1].binding.readers, 1)
+        worker.load({"retry": (PrefixPage("a", (2,), (2,), "retry", 0),)})
+        layer.retry_releases()
+        self.assertFalse(layer.retired)
+        self.assertEqual(store.window_used, 16)
+        layer.release(2)
+        self.assertEqual(store.window_used, 0)
+        self.assertFalse(any(client.refcounts.values()))
+
+    def test_prefix_lease_failed_import_retries_temporary_binding(self):
+        from hisparse_onload.testing import load_test_sdk
+
+        worker, layer, client = self._lease_worker()
+        transfer = worker.transfer
+        gather = transfer.gather_batch
+
+        def fail_after_gather(items, **kwargs):
+            gather(items, **kwargs)
+            self.assertEqual(transfer.store.window_used, 16)
+            raise ValueError("invalid import")
+
+        with (
+            patch.object(transfer, "gather_batch", side_effect=fail_after_gather),
+            patch.object(client, "decrease_refs", side_effect=TimeoutError),
+            self.assertRaises(load_test_sdk().IncompleteRelease),
+        ):
+            worker.load({"one": (PrefixPage("a", (1,), (1,), "one", 0),)})
+        self.assertFalse(layer.pages)
+        self.assertEqual(transfer.store.window_used, 0)
+        self.assertEqual(len(layer.guard.prefix_releases), 1)
+        layer.retry_releases()
+        self.assertFalse(layer.guard.prefix_releases)
+        self.assertFalse(any(client.refcounts.values()))
+
     def test_missing_indexer_is_a_failed_receive(self):
         layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("index",)), "test-model-v1")
         key = uuid4().hex

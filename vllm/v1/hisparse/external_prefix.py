@@ -235,12 +235,16 @@ class PrefixBinding:
     def __init__(self, shards: LogicalRef):
         self.shards = shards
         self.readers = 1
+        self.release_reads = None
 
     def hold(self):
         self.readers += 1
 
     def drop(self):
         if self.readers == 1:
+            if self.release_reads is not None:
+                self.release_reads()
+                self.release_reads = None
             self.shards.release()
         self.readers -= 1
 
@@ -291,6 +295,7 @@ class PrefixWorker:
             raise ValueError("HiSparse host block must equal the source kernel page")
         self.sources = sources
         self.guard = next(iter(sources.values())).guard
+        self._retain_reads = getattr(transfer, "retain_read_cache", None)
         self.indexers = indexers
         self.num_device_blocks = num_device_blocks
         for tensor in indexers.values():
@@ -388,6 +393,23 @@ class PrefixWorker:
                     return False
         return True
 
+    def _retain(self, lookup, key):
+        binding = PrefixBinding(lookup.retain(key))
+        try:
+            if self._retain_reads is not None:
+                binding.release_reads = self._retain_reads(binding.shards.values())
+        except BaseException:
+            self._drop_temporary(binding)
+            raise
+        return binding
+
+    def _drop_temporary(self, binding):
+        try:
+            binding.drop()
+        except Exception:
+            self.guard.prefix_releases.append(binding)
+            raise
+
     def flush(self):
         pages, self.pending = self.pending, ()
         if not pages:
@@ -415,14 +437,14 @@ class PrefixWorker:
             elif not self._matches_local(page, existing):
                 continue
             try:
-                binding = PrefixBinding(lookup.retain(page.key))
+                binding = self._retain(lookup, page.key)
             except KeyError:
                 continue
             try:
                 self._bind_sources(page, binding)
                 self.verified_pages[req_id] = page.position + 1
             finally:
-                binding.drop()
+                self._drop_temporary(binding)
 
     def _index_reads(self, imports):
         for page, binding in imports:
@@ -449,8 +471,8 @@ class PrefixWorker:
         imports = []
         with ExitStack() as holds:
             for page in pages:
-                binding = PrefixBinding(lookup.retain(page.key))
-                holds.callback(binding.drop)
+                binding = self._retain(lookup, page.key)
+                holds.callback(self._drop_temporary, binding)
                 if binding.shards.keys() != self.layout.shards:
                     raise ValueError("Missing HiSparse prefix dependency")
                 if page.verify_only:
