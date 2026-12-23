@@ -4,12 +4,13 @@
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import count
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
+from weakref import WeakSet
 
 import torch
 
@@ -41,6 +42,7 @@ class TransferGuard:
         self.undrained: dict | None = None
         self.prefix_releases: list[PrefixBinding] = []
         self.exporter = exporter or HostPlanExporter()
+        self.mapped_layers: WeakSet[SourceLayer] = WeakSet()
 
     @cached_property
     def writes(self):
@@ -89,10 +91,12 @@ class SourceLayer:
         row_bytes: int,
         num_pages: int,
         guard: TransferGuard | None = None,
+        device_reader=None,
     ):
         from hisparse_onload import RowLayout
 
         self.public = transfer
+        self.device_reader = device_reader
         self.guard = guard if guard is not None else TransferGuard()
         self.layout = RowLayout.linear(page_rows, row_bytes)
         self.row_bytes = row_bytes
@@ -105,7 +109,9 @@ class SourceLayer:
             )
         self.num_pages = num_pages
         self.pages: dict[int, Page] = {}
-        self.retired = []
+        self.retired: deque[Page] = deque()
+        if device_reader is not None:
+            self.guard.mapped_layers.add(self)
         self.writer_id = uuid4().hex
         self.sequence = count()
 
@@ -220,6 +226,8 @@ class SourceLayer:
                 previous.append(self.pages[block])
             page = Page(refs[block], writer, valid, owner=owner, users=1)
             self.pages[block] = page
+            if self.device_reader is not None:
+                self.device_reader.update(block, page)
             if seal_id is not None:
                 completed.append((page, seal_id))
         for page in previous:
@@ -236,7 +244,11 @@ class SourceLayer:
             self.guard.prefix_releases[-1].drop()
             self.guard.prefix_releases.pop()
         while self.retired:
-            page = self.retired[-1]
+            page = self.retired[0]
+            if self.device_reader is not None:
+                with self.guard:
+                    if not self.device_reader.release(page, drain=drained):
+                        return
             if page.owner is not None:
                 if not drained and getattr(page.ref, "complete", False):
                     self.guard.poll_seals(drain=True)
@@ -245,13 +257,19 @@ class SourceLayer:
                     discard_cache()
                 page.owner.close()
             else:
+                assert page.binding is not None
                 page.binding.drop()
-            self.retired.pop()
+            self.retired.popleft()
 
     def _retire(self, page):
         page.users -= 1
         if page.users == 0:
-            self.retired.append(page)
+            if self.device_reader is None:
+                self.retired.appendleft(page)
+            else:
+                self.retired.append(page)
+                with self.guard:
+                    self.device_reader.retire(page)
 
     def _drop(self, page):
         self._retire(page)
@@ -260,6 +278,8 @@ class SourceLayer:
 
     def _replace(self, block: int, page: Page | None) -> None:
         previous = self.pages.get(block)
+        if self.device_reader is not None:
+            self.device_reader.update(block, page)
         if page is not None:
             page.users += 1
             self.pages[block] = page
@@ -282,6 +302,8 @@ class SourceLayer:
                 self._retire(page)
             self.pages.clear()
             self.retry_releases(drained=True)
+            if self.device_reader is not None:
+                self.device_reader.close()
 
     def bind_public(self, block: int, ref: ObjectRef, binding: PrefixBinding) -> None:
         self._check_page(block)
@@ -421,7 +443,31 @@ class SourceLayer:
         self.gather(destination, pairs, stream, require_valid=require_valid)
 
     def try_device_only(self, counts: torch.Tensor) -> bool:
-        return self.guard.exporter.try_device_only(counts)
+        return self.device_reader is None and self.guard.exporter.try_device_only(
+            counts
+        )
+
+    def prepare_device(self) -> None:
+        if self.device_reader is not None:
+            with self.guard:
+                try:
+                    self.device_reader.prepare()
+                except BufferError:
+                    pending = [s for s in self.guard.mapped_layers if s.retired]
+                    if not pending:
+                        raise
+                    for source in pending:
+                        source.retry_releases(drained=True)
+                    self.device_reader.prepare()
+
+    def gather_device(self, destination, rows: MissRows) -> bool:
+        if self.device_reader is None:
+            return False
+        if self.device_reader.dirty:
+            self.prepare_device()
+        with self.guard:
+            self.device_reader.gather(destination, rows)
+        return True
 
     @property
     def poisoned(self) -> bool:
@@ -434,25 +480,49 @@ class SourceLayer:
         req_id_per_token,
         state_indices,
     ):
-        return self.guard.exporter.decode(
-            rows,
-            requests=req_id_per_token
-            if getattr(self.public, "request_affinity", False)
-            else None,
-            states=state_indices,
-        )
+        with self.guard:
+            return self.guard.exporter.decode(
+                rows,
+                requests=req_id_per_token
+                if getattr(self.public, "request_affinity", False)
+                else None,
+                states=state_indices,
+            )
 
     def gather_compact(self, destination, source_rows, destination_rows, counts):
         rows = MissRows(source_rows, destination_rows, counts)
-        self.gather(destination, self.guard.exporter.decode(rows))
+        if not self.gather_device(destination, rows):
+            with self.guard:
+                pairs = self.guard.exporter.decode(rows)
+            self.gather(destination, pairs)
 
 
 class PageSourcePool:
     """One store connection, guard and plan scratch per worker."""
 
-    def __init__(self, transfer: PageTransfer, exporter: HostPlanExporter):
+    def __init__(
+        self,
+        transfer: PageTransfer,
+        exporter: HostPlanExporter,
+        *,
+        mapped_pool=None,
+        graph=False,
+    ):
         self.transfer = transfer
         self.guard = TransferGuard(exporter)
+        self.mapped_pool = mapped_pool
+        self.graph = graph
+        if mapped_pool is not None and (
+            transfer.tail_pool is not None
+            or transfer.pull is not None
+            or transfer.host_cache is not None
+            or transfer.staged_cache is not None
+            or transfer.staged_pipeline is not None
+            or transfer.row_cache is not None
+        ):
+            raise ValueError(
+                "Mapped HiSparse needs immutable pages without other caches"
+            )
         if transfer.profile:
             exporter.counters = Counter()
 
@@ -464,6 +534,7 @@ class PageSourcePool:
             return None
         return {
             **self.transfer.stats(),
+            **(self.mapped_pool.stats() if self.mapped_pool is not None else {}),
             "resolver": dict(self.guard.exporter.counters or {}),
         }
 
@@ -489,16 +560,44 @@ class PageSourcePool:
         store = open_store(
             settings, require_prefix_candidate=uses_external_prefix(config)
         )
-        return cls(PageTransfer(store), exporter)
+        mapped_pool = None
+        if budget := options.get("mapped_history_bytes"):
+            from hisparse_onload.mapped_history import MappedHistoryPool
+
+            mapped_pool = MappedHistoryPool(device="cuda", budget_bytes=budget)
+        return cls(
+            PageTransfer(store),
+            exporter,
+            mapped_pool=mapped_pool,
+            graph=options.get("hisparse_graph_mode") == "piecewise",
+        )
 
     def bind_layer(self, host_cache: torch.Tensor) -> SourceLayer:
         blocks, rows, width = host_cache.shape
+        reader = None
+        if self.mapped_pool is not None:
+            from vllm.v1.hisparse.mapped_reader import MappedPageReader
+
+            page_bytes = rows * width * host_cache.element_size()
+            if self.mapped_pool.budget + page_bytes > self.transfer.store.window_bytes:
+                raise ValueError(
+                    "Reserve one SDK write page beyond mapped_history_bytes"
+                )
+            reader = MappedPageReader(
+                self.mapped_pool,
+                blocks,
+                rows,
+                width * host_cache.element_size(),
+                graph=self.graph,
+                counters=self.guard.exporter.counters,
+            )
         return SourceLayer(
             self.transfer,
             rows,
             width * host_cache.element_size(),
             blocks,
             guard=self.guard,
+            device_reader=reader,
         )
 
     def close(self):

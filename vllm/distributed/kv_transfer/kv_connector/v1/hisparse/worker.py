@@ -528,6 +528,9 @@ class HiSparseConnectorWorker:
             with self.prefix.guard:
                 self.prefix.load(metadata.prefix_loads or {})
             self.prefix.pending = metadata.prefix_saves
+        if num_tokens:
+            for source in self.external_sources:
+                source.prepare_device()
         transfers = (
             metadata.command.page_transfers if metadata.command is not None else []
         )

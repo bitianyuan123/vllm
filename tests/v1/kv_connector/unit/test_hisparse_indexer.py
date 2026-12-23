@@ -318,6 +318,45 @@ def test_private_source_recycling_without_joint_prefix(model_path, split):
         root_connector.shutdown()
 
 
+def test_mapped_history_requires_one_local_store():
+    pair = children()
+    opts = pair[0]["kv_connector_extra_config"]
+    opts["mapped_history_bytes"] = 65536
+    store = opts["hisparse_source_store"]
+    store["local"] = dict(host="127.0.0.1", port=31212)
+    transfer = KVTransferConfig(**connector("MultiConnector", connectors=pair))
+    resolved = source_options(transfer)
+    assert resolved is not None and resolved["mapped_history_bytes"] == 65536
+    assert "mapped_history_bytes" not in resolved["hisparse_source_store"]
+    for override in (
+        dict(owner=dict(host="other")),
+        dict(rh2d_mode="required"),
+        dict(row_cache={}),
+        dict(read_transport={}),
+    ):
+        with pytest.raises(ValueError, match="local DataSystem"):
+            source_options(
+                KVTransferConfig(
+                    **connector(
+                        "HiSparseConnector",
+                        mapped_history_bytes=1,
+                        hisparse_source_store={**store, **override},
+                    )
+                )
+            )
+    for budget in (-1, False, 1 << 63):
+        with pytest.raises(ValueError, match="nonnegative"):
+            source_options(
+                KVTransferConfig(
+                    **connector(
+                        "HiSparseConnector",
+                        mapped_history_bytes=budget,
+                        hisparse_source_store=store,
+                    )
+                )
+            )
+
+
 @pytest.mark.parametrize("mode", ["auto", "packed", "compact"])
 @pytest.mark.parametrize("fast", [True, False])
 def test_hisparse_plan_options_stay_out_of_store_config(mode, fast):

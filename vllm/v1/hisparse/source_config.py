@@ -17,6 +17,7 @@ def _has_options(extra: dict[str, Any]) -> bool:
         or "hisparse_graph_mode" in extra
         or "hisparse_plan_export" in extra
         or "hisparse_device_fast_path" in extra
+        or "mapped_history_bytes" in extra
     )
 
 
@@ -82,6 +83,19 @@ def source_options(transfer: KVTransferConfig | None) -> dict[str, Any] | None:
         )
     if not isinstance(extra.get("hisparse_device_fast_path", True), bool):
         raise ValueError("HiSparse hisparse_device_fast_path must be a boolean.")
+    budget = extra.get("mapped_history_bytes", 0)
+    if type(budget) is not int or not 0 <= budget < 1 << 63:
+        raise ValueError("mapped_history_bytes must be a nonnegative integer.")
+    if budget:
+        store = extra["hisparse_source_store"]
+        if (
+            store.get("backend", "datasystem") != "datasystem"
+            or store.get("rh2d_mode", "staged") != "staged"
+            or not store.get("local")
+            or store.get("owner", store["local"]) != store["local"]
+            or any(k in store for k in ("read_transport", "host_cache", "row_cache"))
+        ):
+            raise ValueError("mapped_history_bytes requires a local DataSystem source.")
     return extra
 
 

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from collections import Counter
 from dataclasses import dataclass
@@ -55,6 +56,10 @@ class HostPlanExporter:
             raise ValueError("Invalid HiSparse plan export mode or size")
         self.device_fast_path = device_fast_path
         self.mode = mode
+        queue = os.getenv("HISPARSE_INDEXER_QUEUE", "0")
+        if queue not in ("0", "1"):
+            raise ValueError("Expected HISPARSE_INDEXER_QUEUE=0 or 1")
+        self.queue = queue == "1"
         self.max_bytes = max_bytes
         self._scratch = threading.local()
         self.counters: Counter[str] | None = None
@@ -123,6 +128,35 @@ class HostPlanExporter:
             ):
                 raise ValueError("Missing HiSparse request to state mapping")
             fields.extend((requests[:batch], states))
+        if self.queue and batch and capacity:
+            from hisparse_onload.indexer_queue import IndexerQueue
+
+            queue = getattr(self._scratch, "queue", None)
+            if (
+                queue is None
+                or queue.max_batch < batch
+                or queue.width < capacity
+                or queue.device != source.device
+            ):
+                queue = IndexerQueue(source.device, batch, capacity)
+                self._scratch.queue = queue
+            if self.counters is not None:
+                queue.counts.clear()
+            records = queue.export(
+                source,
+                destination,
+                counts,
+                slots=requests[:batch] if requests is not None else None,
+                states=states if requests is not None else None,
+            )
+            if self.counters is not None:
+                self.counters["indexer_queue_plans"] += 1
+                self.counters["indexer_queue_records"] += len(records)
+                for name, n in queue.counts.items():
+                    self.counters["indexer_queue_" + name] += n
+            if requests is None:
+                return [[s, d] for _, s, d in records if s >= 0 and d >= 0]
+            return [[s, d, i] for i, s, d in records if s >= 0 and d >= 0]
         snapshot = self._snapshot(fields, rows.storage if requests is None else None)
         if snapshot is None:
             columns = torch.arange(capacity, device=counts.device)

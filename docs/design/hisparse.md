@@ -267,6 +267,73 @@ The host scheduler, network reads and publication remain outside captured
 segments. Full capture and other model implementations are rejected. Validate
 the effective backend and replay behavior on the target GPU before deployment.
 
+### Mapped local pages and the remote miss queue
+
+Two opt-in experiments use the same native residency resolver as the
+standard pinned source. Both consume only the first `counts[b]` entries in
+the physical source and destination rows for token `b`. Top-k selection,
+HBM residency and attention indices remain under the indexer's control.
+
+For immutable local DataSystem pages, omit the remote `owner` above and add
+`"mapped_history_bytes": 33554432` beside `hisparse_source_store`. This example
+allows up to 32 MiB each of live payload and page-aligned registrations.
+Use `staged`, shared-memory objects, and the CUDA host registration library.
+Disable private tails, pull, pipelining and extra read caches. Size the SDK
+window for all bound pages plus outstanding reads and writes. Reserve space
+for old and new versions during CoW. The worker rejects missing SHM, an
+exhausted budget or a conflicting transport. Zero disables mapping.
+
+1. After prefix load and CoW, the worker leases changed pages, registers
+   their backing and prepares updates for one fixed GPU table per layer.
+   A table row stores the CUDA address and one validity mask per 32 rows.
+   A clone shares the lease until its last logical user releases the page.
+2. The copy stream installs pending updates before consuming the miss plan.
+   For source row `s`, the kernel loads the entry at `s // page_rows`, checks
+   bit `s % page_rows`, then copies exactly one row to the strided hot block.
+   The normal ready event orders attention after the copy. This decode path
+   exports no plan to the CPU. Prefill, new page binding and mirror writes
+   still use host control.
+3. With `hisparse_graph_mode="piecewise"`, the copy stream warms up one stable
+   shape and captures just the gather and device assertion on its next use.
+   Replay reads current counts, rows and table contents. Changed pointers or
+   shapes use the eager kernel. Table updates and all I/O stay outside this
+   graph. The last reader's event must complete before unregister and lease
+   release. Retired pages share a fence until the next gather. On binding
+   pressure, drain pending retirements across layers and retry once. Allow
+   8 bytes per hot slot for conflict checks. Each replay increments a device
+   generation and claims only the destinations in the current plan.
+   A missing row, conflicting target or invalid count triggers a device assertion.
+   Treat replay, assertion or drain errors as worker failures. Discard that
+   output and restart the worker before further requests.
+
+For dynamic local or remote reads, leave mapping off. With
+`HISPARSE_INDEXER_QUEUE=1` and a matching CUDA copy library the resolver writes
+a 16-byte header per token and a 16-byte record per miss into a bounded
+pinned queue. Request affinity uses `states[requests[b]]`. Followers share the
+export. Eager host I/O waits for completion before using the records. The
+optional `_hisparse_read_plan` extension unpacks them in C++. Dense plans may
+favor the default packed snapshot. Compare them on identical traces.
+
+With the shared onload checkout on `PYTHONPATH`, a built vLLM CUDA resolver
+and the current onload CUDA library, run the synthetic GPU checks first.
+
+```bash
+HISPARSE_TEST_DEVICE=cuda HISPARSE_PROFILE=1 python -m pytest -q \
+  tests/v1/kv_connector/unit/test_hisparse_external_source.py \
+  -k 'cuda_mapped_indexer or cross_worker_prefix_indexer'
+```
+
+The mapped test uses a synthetic SHM fixture and replaces a page between
+replays. Then repeat the same prefix, sparse decode and release sequence
+against the local worker in eager and piecewise modes. Compare every
+attention index, selected row, padding byte and generated token to the pinned
+reference. Verify `resolver.device_plans`, `captures` and `replays`, no host
+decode export on the mapped run, and zero live mapping leases after drain.
+For remote staged and required runs, compare queue off/on with the same seed
+and inspect `resolver.indexer_queue_*` bytes, submit, wait and unpack times,
+p99 and CPU cost. Check that the intended transport actually carried bytes.
+Do not infer throughput or full-model graph support from the fixture.
+
 ## QSA models
 
 For Qwen4Exp QSA models, HiSparse offloads the main K/V cache.

@@ -1091,6 +1091,8 @@ class HiSparseRuntime:
                 plans = self.index_group.external_plans[_ubatch_key()]
                 key = shared_rows.start, shared_rows.stop
                 if isinstance(plans[key], MissRows):
+                    if self.external_source.gather_device(hot.cache, plans[key]):
+                        return
                     plans[key] = self.external_source.prepare_misses(
                         plans[key],
                         req_id_per_token=req_id_per_token,

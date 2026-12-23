@@ -90,3 +90,32 @@ def test_profile_distinguishes_device_direct_and_compact_plans():
         "packed_input_bytes": 40,
         "compact_plans": 1,
     }
+
+
+def test_indexer_queue_exports_only_resolver_misses(monkeypatch):
+    from collections import Counter
+
+    pytest.importorskip("hisparse_onload.indexer_queue")
+    monkeypatch.setenv("HISPARSE_INDEXER_QUEUE", "1")
+    plan = HostPlanExporter()
+    plan.counters = Counter()
+    rows = MissRows.bind(torch.full((3, 9), -1, dtype=torch.int32))
+    rows.source[:, :2] = torch.tensor([[4, 6], [8, 9], [10, 12]])
+    rows.destination[:, :2] = torch.tensor([[1, 3], [-1, 6], [7, 4]])
+    rows.counts[:] = torch.tensor([1, 2, 0])
+    opts = dict(requests=torch.tensor([1, 0, -1]), states=torch.tensor([55, 99]))
+    assert plan.decode(rows, **opts) == [[4, 1, 99], [9, 6, 55]]
+    assert plan.counters["indexer_queue_record_bytes"] == 16 * (3 + 3)
+    assert plan.counters["indexer_queue_input_rows"] == 12
+    rows.counts.zero_()
+    assert plan.decode(rows, **opts) == []
+    assert plan.counters["indexer_queue_record_bytes"] == 16 * (6 + 3)
+    assert plan.counters["indexer_queue_plans"] == 2
+    rows.counts[-1] = 1
+    with pytest.raises(IndexError, match="request index"):
+        plan.decode(rows, **opts)
+    assert plan.decode(rows) == [[10, 7]]
+    assert "packed_plans" not in plan.counters
+    monkeypatch.setenv("HISPARSE_INDEXER_QUEUE", "invalid")
+    with pytest.raises(ValueError, match="HISPARSE_INDEXER_QUEUE"):
+        HostPlanExporter()

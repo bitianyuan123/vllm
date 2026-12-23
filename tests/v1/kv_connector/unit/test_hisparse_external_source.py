@@ -54,6 +54,147 @@ class TestExternalSource(unittest.TestCase):
         self.addCleanup(source.close)
         return source
 
+    def test_mapped_resolver_uses_current_table_across_cow_release_and_rebind(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.mapped_history import MappedHistoryPool
+        from hisparse_onload.testing import fixture_store
+
+        from vllm.v1.hisparse.external_source import PageSourcePool
+        from vllm.v1.hisparse.plan_export import HostPlanExporter, MissRows
+
+        mapping = MappedHistoryPool(device="cpu", budget_bytes=1 << 17)
+        tx = PageTransfer(fixture_store(1 << 18), profile=True)
+        pool = PageSourcePool(tx, HostPlanExporter(), mapped_pool=mapping, graph=True)
+        self.addCleanup(pool.close)
+        source = pool.bind_layer(
+            torch.empty((16, 4, 16), dtype=torch.uint8, device="meta")
+        )
+        self.addCleanup(source.close)
+        data = torch.arange(8 * 16, dtype=torch.uint8).view(2, 4, 16)
+        source.mirror(data, [(0, 4, 4), (4, 8, 1)])
+        source.clone([(1, 3)])
+        source.prepare_device()
+        self.assertEqual(mapping.stats()["mapped_history_leases"], 2)
+        raw = torch.full((4, 5, 16), 255, dtype=torch.uint8)
+        dest = raw[:, :4]
+        plan = MissRows.bind(torch.full((2, 5), -1, dtype=torch.int32))
+        plan.source[:] = torch.tensor([[4, 8], [12, 9]])
+        plan.destination[:] = torch.tensor([[4, 7], [0, 1]])
+        plan.counts[:] = torch.tensor([2, 1])
+        for _ in range(2):
+            self.assertTrue(source.gather_device(dest, plan))
+            self.assertTrue(torch.equal(dest[1, 0], data[0, 0]))
+            self.assertTrue(torch.equal(dest[1, 3], data[1, 0]))
+            self.assertTrue(torch.equal(dest[0, 0], data[0, 0]))
+        plan.destination[0, 1] = 4
+        with self.assertRaisesRegex(ValueError, "same hot slot"):
+            source.gather_device(dest, plan)
+        plan.destination[0, 1] = 7
+        plan.counts[1] = 2
+        with self.assertRaisesRegex(ValueError, "unwritten"):
+            source.gather_device(dest, plan)
+        source.mirror(data, [(5, 9, 1), (7, 12, 1)])
+        source.prepare_device()
+        source.gather_device(dest, plan)
+        self.assertTrue(torch.equal(dest[0, 0], data[1, 3]))
+        self.assertTrue(torch.equal(dest[0, 1], data[1, 1]))
+        self.assertTrue(torch.equal(dest[1, 0], data[0, 0]))
+        self.assertTrue((raw[:, 4] == 255).all())
+        source.release(1)
+        with self.assertRaisesRegex(ValueError, "unwritten"):
+            source.gather_device(dest, plan)
+        source.mirror(data, [(2, 4, 1)])
+        source.gather_device(dest, plan)
+        self.assertTrue(torch.equal(dest[1, 0], data[0, 2]))
+        plan.counts.fill_(0)
+        dest.fill_(255)
+        source.gather_device(dest, plan)
+        self.assertTrue((dest == 255).all())
+        self.assertEqual(pool.stats()["resolver"]["device_plans"], 5)
+        self.assertNotIn("packed_plans", pool.stats()["resolver"])
+        source.close()
+        self.assertEqual(tx.store.window_used, 0)
+        self.assertEqual(pool.stats()["mapped_history_leases"], 0)
+        self.assertEqual(pool.stats()["mapped_history_registered_bytes"], 0)
+
+    def test_mapped_batch_retirement_reuses_one_fence_and_drains_on_pressure(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.mapped_history import MappedHistoryPool
+        from hisparse_onload.testing import fixture_store
+
+        from vllm.v1.hisparse.external_source import PageSourcePool
+        from vllm.v1.hisparse.plan_export import HostPlanExporter
+
+        mapping = MappedHistoryPool(device="cpu", budget_bytes=1 << 17)
+        tx = PageTransfer(fixture_store(1 << 18))
+        pool = PageSourcePool(tx, HostPlanExporter(), mapped_pool=mapping)
+        self.addCleanup(pool.close)
+        layout = torch.empty((16, 4, 16), dtype=torch.uint8, device="meta")
+        with self.assertRaisesRegex(ValueError, "write page"):
+            pool.bind_layer(
+                torch.empty((1, 4, 65536), dtype=torch.uint8, device="meta")
+            )
+        source = pool.bind_layer(layout)
+        self.addCleanup(source.close)
+        payload = torch.zeros((8, 4, 16), dtype=torch.uint8)
+        source.mirror(payload, [(0, 4, 32)])
+        source.prepare_device()
+        reader = source.device_reader
+        stream = reader.stream = Mock()
+        event = stream.record_event.return_value
+        event.query.side_effect = [False, True]
+        source.mirror(payload, [(0, 4, 32)])
+        self.assertEqual(len(source.retired), 8)
+        stream.record_event.assert_called_once()
+        source.retry_releases()
+        self.assertFalse(source.retired)
+        self.assertEqual(event.query.call_count, 2)
+        self.assertEqual(mapping.stats()["mapped_history_leases"], 0)
+        source.prepare_device()
+        reader.last_use = None
+        fence = stream.record_event.return_value = Mock()
+        fence.query.return_value = False
+        source.mirror(payload, [(0, 4, 32)])
+        other = pool.bind_layer(layout)
+        self.addCleanup(other.close)
+        other.mirror(payload, [(0, 4, 4)])
+        original = mapping.bind_addresses
+
+        def bind(store, refs):
+            if source.retired:
+                raise BufferError("mapping budget exceeded")
+            return original(store, refs)
+
+        with patch.object(mapping, "bind_addresses", side_effect=bind) as acquire:
+            other.prepare_device()
+        self.assertEqual(acquire.call_count, 2)
+        fence.synchronize.assert_called_once()
+        self.assertFalse(source.retired)
+
+    def test_mapping_budget_failure_keeps_source_releasable(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.mapped_history import MappedHistoryPool
+        from hisparse_onload.testing import fixture_store
+
+        from vllm.v1.hisparse.external_source import PageSourcePool
+        from vllm.v1.hisparse.plan_export import HostPlanExporter
+
+        mapping = MappedHistoryPool(device="cpu", budget_bytes=16)
+        tx = PageTransfer(fixture_store(1 << 18))
+        pool = PageSourcePool(tx, HostPlanExporter(), mapped_pool=mapping)
+        self.addCleanup(pool.close)
+        source = pool.bind_layer(
+            torch.empty((3, 4, 16), dtype=torch.uint8, device="meta")
+        )
+        self.addCleanup(source.close)
+        source.mirror(torch.zeros((1, 4, 16), dtype=torch.uint8), [(0, 4, 4)])
+        with self.assertRaises(BufferError):
+            source.prepare_device()
+        self.assertIn(1, source.pages)
+        source.release(1)
+        source.close()
+        self.assertEqual(tx.store.window_used, 0)
+
     def test_mirror_pipeline_preserves_shared_cow_and_failed_group(self):
         from hisparse_onload import PageTransfer
         from hisparse_onload.testing import fixture_store
@@ -458,7 +599,56 @@ class TestExternalSource(unittest.TestCase):
             private.owner.store.acquire_read(private.ref)
         self.assertEqual(self.transfer.store.window_used, 0)
 
-    def check_native_resolver(self, source, resident):
+    def test_cuda_mapped_indexer_replays_replaced_page(self):
+        if self.device.type != "cuda":
+            self.skipTest(
+                "requires the CUDA resolver and the host registration library"
+            )
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.mapped_history import MappedHistoryPool
+        from hisparse_onload.testing import fixture_store
+        from onload_tests.test_read_segments import PoolKV
+
+        from vllm.v1.hisparse.external_source import PageSourcePool
+        from vllm.v1.hisparse.plan_export import HostPlanExporter
+
+        client = PoolKV()
+        tx = PageTransfer(fixture_store(1 << 18, client=client), profile=True)
+        mapping = MappedHistoryPool(device=self.device, budget_bytes=1 << 17)
+        pool = PageSourcePool(tx, HostPlanExporter(), mapped_pool=mapping, graph=True)
+        self.addCleanup(pool.close)
+        source = pool.bind_layer(
+            torch.empty((16, 4, 16), dtype=torch.uint8, device="meta")
+        )
+        self.addCleanup(source.close)
+        resident = (
+            torch.arange(8 * 5 * 16, device=self.device)
+            .to(torch.uint8)
+            .view(8, 5, 16)[:, :4]
+        )
+        source.mirror(resident, [(4, 24, 4), (11, 33, 1)])
+        for i, page in enumerate(source.pages.values()):
+            client.map_page(page.ref, offset=128 + i * 64)
+        source.prepare_device()
+
+        def replace():
+            source.mirror(resident, [(0, 24, 4)])
+            client.map_page(source.pages[6].ref, offset=256)
+            source.prepare_device()
+
+        with patch.object(source, "prepare_misses", side_effect=AssertionError):
+            self.check_native_resolver(source, resident, replace)
+        counters = pool.stats()["resolver"]
+        self.assertEqual(counters["captures"], 1)
+        self.assertEqual(counters["replays"], 2)
+        self.assertEqual(counters["device_plans"], 3)
+        self.assertEqual(source.device_reader.generation.item(), 3)
+        source.close()
+        self.assertEqual(pool.stats()["mapped_history_leases"], 0)
+        self.assertEqual(pool.stats()["mapped_history_registered_bytes"], 0)
+        self.assertEqual(tx.store.window_used, 0)
+
+    def check_native_resolver(self, source, resident, replace=None):
         try:
             import vllm._C  # noqa: F401
         except ModuleNotFoundError as error:
@@ -500,12 +690,15 @@ class TestExternalSource(unittest.TestCase):
         cache = HiSparseCacheHandle(runtime)
         cache.all_context_pages_on_device = False
         expected = torch.stack((resident[1, 0], resident[2, 3]))
-        for _ in range(2):
+        for step in range(3 if replace else 2):
+            if step == 2 and replace is not None:
+                replace()
+                expected[0] = resident[0, 1]
             runtime.begin_forward()
             slots, counts = cache.resolve_residency(
                 ids([0]),
                 ids([[6, 8]]),
-                ids([[0, 5]]),
+                ids([[1 if step == 2 else 0, 5]]),
                 block_size=4,
                 num_valid_rows=ids([1]),
                 return_valid_counts=True,
@@ -514,6 +707,10 @@ class TestExternalSource(unittest.TestCase):
             torch.testing.assert_close(
                 raw.view(torch.uint8).view(-1, 16)[slots[0].long()], expected
             )
+
+    @patch.dict(os.environ, HISPARSE_INDEXER_QUEUE="1")
+    def test_indexer_queue_routes_sparse_misses_by_stable_request_slot(self):
+        self.test_runtime_routes_sparse_misses_by_stable_request_slot()
 
     def test_runtime_routes_sparse_misses_by_stable_request_slot(self):
         try:

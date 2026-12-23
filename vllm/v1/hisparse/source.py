@@ -15,6 +15,10 @@ from vllm.v1.hisparse.plan_export import MissRows
 class HiSparseSource(Protocol):
     """Rows are physical, including the host null block. No scheduler ownership."""
 
+    def prepare_device(self) -> None: ...
+
+    def gather_device(self, destination: torch.Tensor, rows: MissRows) -> bool: ...
+
     def try_device_only(self, counts: torch.Tensor) -> bool: ...
 
     @property
