@@ -8,12 +8,13 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import count
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import torch
 
 from vllm.v1.hisparse.plan_export import HostPlanExporter, MissRows, check_host_io
+from vllm.v1.hisparse.source_config import source_store_config as source_store_config
 
 if TYPE_CHECKING:
     from hisparse_onload import PageTransfer
@@ -22,17 +23,6 @@ if TYPE_CHECKING:
 
     from vllm.config import VllmConfig
     from vllm.v1.hisparse.external_prefix import PrefixBinding
-
-
-def source_store_config(vllm_config: VllmConfig) -> dict[str, Any] | None:
-    from vllm.v1.hisparse.graph_policy import validate_source_execution
-    from vllm.v1.hisparse.source_config import source_options
-
-    extra = source_options(getattr(vllm_config, "kv_transfer_config", None))
-    if extra is None:
-        return None
-    validate_source_execution(vllm_config, extra)
-    return extra["hisparse_source_store"]
 
 
 class TransferGuard:
@@ -485,7 +475,20 @@ class PageSourcePool:
         store = open_store(
             settings, require_prefix_candidate=uses_external_prefix(config)
         )
-        return cls(PageTransfer(store), exporter)
+        try:
+            return cls(PageTransfer(store), exporter)
+        except BaseException:
+            release = getattr(store, "release_native_reads", None)
+            if release is not None:
+                release()
+            raise
+
+    def bind_prefix(self, config, caches, sources, kv_caches):
+        from vllm.v1.hisparse.external_prefix import PrefixWorker
+
+        return PrefixWorker.bind_if_joint(
+            config, caches, self.transfer, sources, kv_caches
+        )
 
     def bind_layer(self, host_cache: torch.Tensor) -> SourceLayer:
         blocks, rows, width = host_cache.shape
@@ -498,6 +501,11 @@ class PageSourcePool:
         )
 
     def close(self):
+        self.guard.check()
+        self.guard.poll_seals(drain=True)
         cache = getattr(self.transfer, "host_cache", None)
         if cache is not None:
             cache.close()
+        release = getattr(self.transfer.store, "release_native_reads", None)
+        if release is not None:
+            release()

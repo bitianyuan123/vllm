@@ -29,7 +29,6 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
 from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.binding import get_kv_sharing_readers
-from vllm.v1.hisparse.external_prefix import PrefixWorker
 from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
@@ -41,6 +40,7 @@ from vllm.v1.hisparse.runtime import (
     release_pinned_state,
     update_hisparse_residency,
 )
+from vllm.v1.hisparse.source_config import uses_external_prefix
 from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseRowMirror
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -51,8 +51,8 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
         HiSparseConnectorMetadata,
     )
-    from vllm.v1.hisparse.external_source import PageSourcePool
-    from vllm.v1.hisparse.source import HiSparseSource
+    from vllm.v1.hisparse.external_prefix import PrefixWorker
+    from vllm.v1.hisparse.source import HiSparseSource, HiSparseSourceProvider
     from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 
@@ -300,11 +300,13 @@ class HiSparseConnectorWorker:
                 host_leader_rank=host_leader_rank,
             )
             self.prefix = None
-            if self.external_sources:
-                self.prefix = PrefixWorker.bind_if_joint(
+            if self.external_sources and uses_external_prefix(self.vllm_config):
+                bind_prefix = getattr(self._source_pool, "bind_prefix", None)
+                if bind_prefix is None:
+                    raise ValueError("HiSparse source cannot bind joint prefixes.")
+                self.prefix = bind_prefix(
                     self.vllm_config,
                     self.kv_cache_config,
-                    self._source_pool.transfer,
                     dict(zip(cache_layer_names, self.external_sources, strict=True)),
                     kv_caches,
                 )
@@ -445,7 +447,7 @@ class HiSparseConnectorWorker:
             self._pending_invalid_block_ids.clear()
 
     @property
-    def _source_pool(self) -> PageSourcePool:
+    def _source_pool(self) -> HiSparseSourceProvider:
         pool = self.cache_handles[0].runtime.host_pool
         assert pool is not None and pool.source_pool is not None
         return pool.source_pool

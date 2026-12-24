@@ -574,3 +574,72 @@ allocator, copy implementation, hot layout, and replacement policy should stay
 platform-specific. NVIDIA uses the current accelerator LRU and fused host/hot
 kernel. Other accelerators can implement `HiSparseBackend` and return its class
 path from their platform override without changing the shared control flow.
+
+## External page sources and DataSystem READ
+
+The pinned host path remains the default. The external path needs an explicit
+`hisparse_source_store` object on `HiSparseConnector.kv_connector_extra_config`.
+The connector owns block lifetimes. The residency code selects missing rows.
+The source resolves those rows and keeps the bytes alive through completion.
+Neither the scheduler nor model code opens a transport.
+
+```text
+source_options → open_source_pool → HiSparseSourceProvider.bind_layer
+scheduler blocks → mirror / clone / release → per-layer logical page table
+residency misses → prepare_misses → gather → attention
+layer.close → pool.close → release_native_reads
+```
+
+The logical host tensor for a bound external layer is on the meta device.
+It supplies the block count, rows per block and row stride. Passing it to host
+registration or a physical host-copy kernel is an error. The original pinned
+path still registers its physical allocation. The provider should use the
+same physical row numbering, including the null block, for both reads and
+writes.
+
+### Provider contract
+
+The default provider, `pages`, opens one `PageSourcePool` per worker instance.
+It imports the joint-prefix implementation only when needed. A custom
+provider can expose a trusted package entry point under the
+`vllm.hisparse_sources` group and set `hisparse_source_provider` to its name.
+The name must be a Python identifier. The factory receives `config` and
+`settings` as keyword arguments. It returns a
+`vllm.v1.hisparse.source.HiSparseSourceProvider` implementing `bind_layer`,
+`check`, `stats` and `close`. Each bound layer implements `HiSparseSource`.
+Missing or duplicate registrations and incompatible providers fail at
+startup. This experimental extension does not guarantee a stable plugin ABI.
+
+Joint prefix publication requires the built-in provider, eager host mirroring
+and a store with candidate publication support. With an independent indexer,
+configure the built-in `HiSparseConnector` and `OffloadingConnector` as the two
+children of `MultiConnector`, set both roles to `kv_both`, enable prefix caching
+and set `hisparse_indexer_mode` to `offloader` on the HiSparse child. Keep the
+default load policy. A custom provider still has to satisfy the execution and
+topology checks in `source_config.py` and `graph_policy.py`.
+
+### DataSystem configuration
+
+In the built-in provider's store dictionary, `local` and `owner` identify
+DataSystem Workers A and B. No third service is required. Use the matching
+DataSystem SDK and `hisparse_onload` package in the worker environment.
+
+| Store setting | Behavior |
+| --- | --- |
+| `native_read_mode="off"` | Preserve the existing store path. |
+| `native_read_mode="worker"` | A Worker issues the READ to B and exposes the completed buffer to the SDK. |
+| `native_read_mode="client"` | The SDK issues the READ under a remote lease. Requires distinct explicit endpoints, trusted deployment and `native_read_trusted=true`. |
+| `rh2d_mode="staged"` | Required for the two native modes. The store must be volatile and support packed intervals. |
+
+The local window is bounded by `window_bytes`. For an exact-interval experiment
+set `HISPARSE_READ_POLICY=exact` and explicitly choose the intended integrity
+policy. The store validates leases and owns all device registration. The root
+pool drains pending seals and the host cache before releasing native readers.
+An unconfirmed drain must not recycle storage.
+
+The external path currently targets single-rank CUDA MLA without speculative
+decoding. Use eager execution for general testing. The separate piecewise
+policy only allows the model and compilation combinations validated in
+`graph_policy.py`. Host-side I/O cannot run inside a captured graph. The
+graph and no-round-trip properties of the original pinned path do not extend
+to arbitrary providers or device misses.

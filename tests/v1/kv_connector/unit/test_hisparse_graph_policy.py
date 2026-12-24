@@ -277,3 +277,56 @@ def test_dynamo_keeps_source_access_outside_captured_segments(config):
         ops.unified_mla_kv_cache_update,
         ops.unified_mla_attention_with_output,
     ]
+
+
+def test_provider_is_per_engine_and_never_registers_logical_rows(
+    config, monkeypatch, tmp_path
+):
+    from vllm.v1.hisparse.runtime import HiSparseHostPool
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+
+    extra = config.kv_transfer_config.kv_connector_extra_config
+    extra["hisparse_source_provider"] = "cpu_rows"
+    config.cache_config.enable_prefix_caching = False
+    info = tmp_path / "example_rows-1.0.dist-info"
+    info.mkdir()
+    (info / "entry_points.txt").write_text(
+        "[vllm.hisparse_sources]\ncpu_rows = cpu_rows_provider:open_pool\n"
+    )
+    (tmp_path / "cpu_rows_provider.py").write_text(
+        "from vllm.v1.hisparse.external_source import PageSourcePool\n"
+        "from vllm.v1.hisparse.plan_export import HostPlanExporter\n"
+        "class ProviderTransport:\n"
+        "    profile = False\n"
+        "    store = None\n"
+        "def open_pool(*, config, settings):\n"
+        "    assert settings == {'namespace': 'test'}\n"
+        "    return PageSourcePool(ProviderTransport(), HostPlanExporter())\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    caches = KVCacheConfig(num_blocks=2, kv_cache_tensors=[], kv_cache_groups=[])
+    a = HiSparseHostPool(config, caches)
+    b = HiSparseHostPool(config, caches)
+    assert a.source_pool is not None and b.source_pool is not None
+    assert a.source_pool is not b.source_pool
+    assert a.allocate(128).is_meta and a.registered is None
+    assert a.allocate(128) is a.backing
+    assert b.backing is None
+    a.source_pool.close()
+    b.source_pool.close()
+
+
+def test_provider_cannot_silently_take_joint_prefix_ownership(config):
+    from vllm.v1.hisparse.source import open_source_pool
+
+    extra = config.kv_transfer_config.kv_connector_extra_config
+    extra["hisparse_source_provider"] = "unknown_provider"
+    config.cache_config.enable_prefix_caching = True
+    with pytest.raises(ValueError, match="Joint HiSparse prefixes"):
+        open_source_pool(config)
+    config.cache_config.enable_prefix_caching = False
+    with pytest.raises(ValueError, match="Expected one installed"):
+        open_source_pool(config)
+    extra["hisparse_source_provider"] = "not.a.module"
+    with pytest.raises(ValueError, match="named source"):
+        open_source_pool(config)

@@ -209,11 +209,17 @@ def allocate_hisparse_kv_caches(
         kv_caches.update(zip(tensor.layers, views))
     (device_base,) = kv_caches.memory.base_tensors
     (device_reg,) = kv_caches.memory.registration_tensors
-    assert host_pool.registered is not None
+    if backing.is_meta:
+        if getattr(host_pool, "source_pool", None) is None:
+            raise ValueError("A logical host layout requires a HiSparse source")
+        host_reg = ()
+    else:
+        assert host_pool.registered is not None
+        host_reg = (host_pool.registered,)
     kv_caches.memory = replace(
         kv_caches.memory,
         base_tensors=(device_base, backing),
-        registration_tensors=(device_reg, (host_pool.registered,)),
+        registration_tensors=(device_reg, host_reg),
         segments=kv_cache_config.segments(layout),
         layer_spans=kv_cache_config.layer_spans(layout),
     )
@@ -317,7 +323,7 @@ def bind_hisparse_kv_caches(
     host_pool: HiSparseHostPool,
 ) -> list[HiSparseCacheHandle]:
     """Bind existing cache storage and block tables; return the bound handles."""
-    assert host_pool.registered is not None
+    pool = getattr(host_pool, "source_pool", None)
     (host_group_id,) = kv_cache_config.host_group_ids
     host_specs = kv_cache_config.kv_cache_groups[host_group_id].kv_cache_specs
     kv_sharing_readers = get_kv_sharing_readers(forward_context)
@@ -403,9 +409,14 @@ def bind_hisparse_kv_caches(
             ):
                 raise RuntimeError("HiSparse device and hot layouts must match.")
             host_cache = kv_caches[layer_name]
-            assert host_cache.untyped_storage().data_ptr() == (
-                host_pool.registered.untyped_storage().data_ptr()
-            )
+            if pool is not None:
+                if not host_cache.is_meta:
+                    raise ValueError("External HiSparse requires a logical host layout")
+            else:
+                assert host_pool.registered is not None
+                assert host_cache.untyped_storage().data_ptr() == (
+                    host_pool.registered.untyped_storage().data_ptr()
+                )
             if not isinstance(host_specs[layer_name], MLAAttentionSpec):
                 token_rows = host_cache.transpose(1, 2)
                 try:
@@ -415,7 +426,6 @@ def bind_hisparse_kv_caches(
                         "HiSparse sparse GQA requires unpadded, "
                         "contiguous token rows in the host KV cache."
                     ) from error
-            pool = getattr(host_pool, "source_pool", None)
             external_source = pool.bind_layer(host_cache) if pool is not None else None
             for handle in (cache_handle, *readers):
                 handle.runtime.external_source = external_source

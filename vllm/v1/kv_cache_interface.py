@@ -1256,7 +1256,8 @@ class KVCacheMemory:
     registration_tensors: tuple[tuple[torch.Tensor, ...], ...]
     """Each block pool's contiguous, physically backed tensors, by pool ID: what
     a transport registers (one memory region each). Together they cover every
-    live block of the pool."""
+    live block of the pool. A logical HiSparse source has no registered
+    host backing and contributes an empty tuple."""
 
     segments: tuple[KVCacheBlockSpan, ...]
     """Whole block slots (`length == block_stride`) partitioning each pool into

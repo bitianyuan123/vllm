@@ -38,10 +38,9 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.external_prefix import PrefixLayout, PrefixPage, PrefixScheduler
-from vllm.v1.hisparse.external_source import source_store_config
 from vllm.v1.hisparse.graph_policy import requires_piecewise
 from vllm.v1.hisparse.layout import get_hisparse_steady_state_concurrency
-from vllm.v1.hisparse.source_config import uses_external_prefix
+from vllm.v1.hisparse.source_config import source_store_config, uses_external_prefix
 from vllm.v1.hisparse.types import (
     HiSparseResidencyUpdate,
     HiSparseRowMirror,

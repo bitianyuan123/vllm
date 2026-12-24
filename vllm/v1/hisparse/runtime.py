@@ -25,12 +25,9 @@ from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.hisparse.backend import get_hisparse_backend
-from vllm.v1.hisparse.external_source import (
-    PageSourcePool,
-    source_store_config,
-)
 from vllm.v1.hisparse.plan_export import MissRows, check_host_io
-from vllm.v1.hisparse.source import HiSparseSource
+from vllm.v1.hisparse.source import HiSparseSource, open_source_pool
+from vllm.v1.hisparse.source_config import source_store_config
 from vllm.v1.hisparse.types import HiSparseResidencyUpdate
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
@@ -277,7 +274,7 @@ class HiSparseHostPool:
         self.registered: torch.Tensor | None = None
         self.shared_region: SharedOffloadRegion | None = None
         self.pinned: list[torch.Tensor] = []
-        self.source_pool = PageSourcePool.open(vllm_config)
+        self.source_pool = open_source_pool(vllm_config)
 
     def allocate(self, size: int) -> torch.Tensor:
         if self.backing is not None:
@@ -286,7 +283,6 @@ class HiSparseHostPool:
         config = self.kv_cache_config
         if self.source_pool is not None:
             self.backing = torch.empty(size, dtype=torch.int8, device="meta")
-            self.registered = self.backing
         elif config.hisparse_shared_host_pool:
             tensor_sizes = [
                 size
@@ -734,7 +730,7 @@ class HiSparseRuntime:
     hot_backing: torch.Tensor
     hot_block_table: torch.Tensor
     _host_cache: torch.Tensor
-    registered_host_pool: torch.Tensor
+    registered_host_pool: torch.Tensor | None
 
     def __init__(
         self,
@@ -873,7 +869,7 @@ class HiSparseRuntime:
             self._host_cache = torch.empty(
                 (1, self.row_width), dtype=self.kv_dtype, device="cpu"
             ).expand(rows, -1)
-            self.registered_host_pool = kv_cache
+            self.registered_host_pool = None
             self.cache_ops = self.backend.create_cache_ops(self)
             return
         if kv_cache.device.type != "cpu":
