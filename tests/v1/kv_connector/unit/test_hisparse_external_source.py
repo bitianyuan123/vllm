@@ -534,6 +534,41 @@ class TestExternalSource(unittest.TestCase):
     def test_pd_full_history_private_pages_and_cow(self):
         from hisparse_onload import PageTransfer
 
+        self._check_pd_history(PageTransfer(self.connect()))
+
+    def test_pd_adopted_client_reads_drain_after_cow(self):
+        from hisparse_onload import PageTransfer, ReadPolicy
+        from hisparse_onload.testing import load_test_sdk
+
+        if self.device.type != "cpu" or os.environ.get("HISPARSE_DS_CONFIG"):
+            self.skipTest("Two-rail CPU loopback only")
+        try:
+            from onload_tests.r9_client_loopback import setup
+            from onload_tests.r9_pull_loopback import direct_mock
+        except ModuleNotFoundError as exc:
+            if exc.name != "onload_tests":
+                raise
+            self.skipTest(str(exc))
+
+        for mode in ("staged", "required"):
+            with self.subTest(mode=mode), direct_mock():
+                channel, reader = setup(mode, source="prepared")
+                producer = load_test_sdk().HiSparseStore(
+                    channel.kv,
+                    65536,
+                    namespace="ds-client-loopback",
+                    integrity_mode="standard",
+                )
+                self.transfer = PageTransfer(producer)
+                tx = PageTransfer(reader, read_policy=ReadPolicy("exact"))
+                self._check_pd_history(tx)
+                self.assertFalse(channel.kv.imported)
+                self.assertFalse(channel.kv.regions)
+                self.assertFalse(any(channel.kv.refcounts.values()))
+                self.assertEqual(tx.stats()["pull_ds_released"], 7)
+                tx.close_reads()
+
+    def _check_pd_history(self, tx):
         from vllm.sampling_params import SamplingParams
         from vllm.v1.core.kv_cache_manager import KVCacheBlocks
         from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -604,7 +639,6 @@ class TestExternalSource(unittest.TestCase):
         self.assertEqual(d_schedule.allocate("d", incoming, 14), 1)
         receives, sending = d_schedule.commands([], None)
         self.assertEqual(sending, ())
-        tx = PageTransfer(self.connect())
         dst = self.layer(tx)
         other = torch.full_like(index, 42)
         decoded = PrefixWorker(layout, tx, {"kv": dst}, {"i": other}, 8)
