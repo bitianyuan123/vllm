@@ -3,6 +3,7 @@
 
 import ast
 import dataclasses
+import inspect
 import json
 import operator
 import os
@@ -534,6 +535,30 @@ def _decompose_size_nodes(graph: fx.GraphModule) -> None:
         graph.graph.erase_node(node)
 
 
+def _normalize_split_outputs(split_gm: fx.GraphModule) -> None:
+    """Match FX tuple_return=True on builds without that argument."""
+    changed = False
+    for call in list(split_gm.graph.nodes):
+        if call.op != "call_module":
+            continue
+        partition = split_gm.get_submodule(str(call.target))
+        assert isinstance(partition, fx.GraphModule)
+        output = next(node for node in partition.graph.nodes if node.op == "output")
+        (result,) = output.args
+        if isinstance(result, tuple):
+            continue
+        output.args = ((result,),)
+        partition.recompile()
+        users = list(call.users)
+        with split_gm.graph.inserting_after(call):
+            value = split_gm.graph.call_function(operator.getitem, (call, 0))
+        for user in users:
+            user.replace_input_with(call, value)
+        changed = True
+    if changed:
+        split_gm.recompile()
+
+
 def split_graph(
     graph: fx.GraphModule, splitting_ops: list[str]
 ) -> tuple[fx.GraphModule, list[SplitItem]]:
@@ -581,13 +606,17 @@ def split_graph(
     # the semantics of the graph will change when we
     # have mutations in the graph
     with _use_lazy_graph_module(True):
-        split_gm = torch.fx.passes.split_module.split_module(
+        split = torch.fx.passes.split_module.split_module
+        supports_tuple = "tuple_return" in inspect.signature(split).parameters
+        split_gm = split(
             graph,
             None,
             lambda node: node_to_subgraph_id[node],
             keep_original_order=True,
-            tuple_return=True,
+            **({"tuple_return": True} if supports_tuple else {}),
         )
+        if not supports_tuple:
+            _normalize_split_outputs(split_gm)
 
     outputs = []
 

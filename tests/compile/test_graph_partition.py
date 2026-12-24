@@ -32,6 +32,31 @@ def reset_default_device():
     torch.set_default_device(None)
 
 
+def test_split_without_tuple_return(monkeypatch):
+    original = fx.passes.split_module.split_module
+
+    def legacy_split(graph, root, callback, *, keep_original_order):
+        assert keep_original_order
+        return original(graph, root, callback, keep_original_order=keep_original_order)
+
+    def model(x):
+        a, b = torch.chunk(x, 2)
+        c = torch.sin(a)
+        return c + b, c * b
+
+    monkeypatch.setattr(fx.passes.split_module, "split_module", legacy_split)
+    x = torch.randn(6, 4)
+    split, items = split_graph(make_fx(model)(x), ["aten::sin"])
+    assert len(items) == 3
+    for item, size in zip(items, (2, 1, 2)):
+        item.graph.graph.lint()
+        output = next(n for n in item.graph.graph.nodes if n.op == "output")
+        assert isinstance(output.args[0], tuple)
+        assert len(output.args[0]) == size
+    split.graph.lint()
+    torch.testing.assert_close(split(x), model(x))
+
+
 def test_getitem_moved_to_producer_subgraph():
     """Test that getitem operations are moved to the same subgraph as their input,
     preventing tuple inputs to submodules.
