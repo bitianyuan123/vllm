@@ -469,7 +469,7 @@ class PrefixWorker:
             for i, block in enumerate(page.index_blocks):
                 raw, physical, packed, pairs, size = self._index(name, block)
                 ref = shards[f"index/{name}/{i}"]
-                if size != ref.size:
+                if size != ref.size or not ref.digest:
                     return False
                 payload = bytearray(size)
                 write_blocks(

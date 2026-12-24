@@ -172,7 +172,21 @@ def _index_batches(worker, name, tasks):
                         data[offset + keep * stride : end] = bytes((n - keep) * stride)
                         offset = end
             items.append((role, data))
-        yield items
+        yield items, payload.toreadonly()
+
+
+def _put_index_extent(scratch, group, packed):
+    store = scratch.store
+    if not getattr(store, "confirm_created", False):
+        return scratch.put_extent(group[0][0], [data for _, data in group])
+
+    # The D2H batch and padding writes are complete. No alias writes until commit.
+    lease = store.begin_sealed_write(group[0][0], packed)
+    try:
+        return store.commit_extent(lease, len(group[0][1]))
+    except BaseException:
+        store.abort(lease)
+        raise
 
 
 def publish(worker: PrefixWorker, plan: HandoffPlan):
@@ -213,7 +227,10 @@ def publish(worker: PrefixWorker, plan: HandoffPlan):
                 )
                 if isinstance(page.owner, _ExtentOwner):
                     exclusive = complete[page.owner] == page.owner.pages
-                if exclusive and page.owner and not isinstance(page.ref, PrivateTail):
+                elif isinstance(page.ref, PrivateTail) or page.ref.digest is None:
+                    # A chunked producer can seal a local tail before P/D publication.
+                    exclusive = False
+                if exclusive and page.owner:
                     if not isinstance(page.owner, _ExtentOwner):
                         page.transfer.discard_host_cache()
                     elif page.owner not in drained:
@@ -243,21 +260,21 @@ def publish(worker: PrefixWorker, plan: HandoffPlan):
             entries[role] = scratch.store, scratch.put(role, data)
         if scratch is not None:
             for name, tasks in pending_index.items():
-                for batch in _index_batches(worker, name, tasks):
+                for batch, packed in _index_batches(worker, name, tasks):
                     if extent_pages == 1:
                         refs = scratch.put_batch(batch)
                         for (role, _), ref in zip(batch, refs, strict=True):
                             entries[role] = scratch.store, ref
                         continue
-                    limit = max(1, min(extent_pages, (64 << 20) // len(batch[0][1])))
+                    size = len(batch[0][1])
+                    limit = max(1, min(extent_pages, (64 << 20) // size))
                     for i in range(0, len(batch), limit):
                         group = batch[i : i + limit]
                         if len(group) == 1:
                             refs = scratch.put_batch(group)
                         else:
-                            refs = scratch.put_extent(
-                                group[0][0], [data for _, data in group]
-                            )
+                            span = packed[i * size : (i + len(group)) * size]
+                            refs = _put_index_extent(scratch, group, span)
                         for (role, _), ref in zip(group, refs, strict=True):
                             entries[role] = scratch.store, ref
         metadata = plan.metadata(worker)
@@ -299,7 +316,7 @@ def _content_digests(items):
 
     def extent(item):
         store, ref = item
-        return None if ref.digest is not None else (store, ref.parent)
+        return None if ref.digest is not None else (store, getattr(ref, "parent", ref))
 
     for key, group in groupby(items, extent):
         if key is None:
@@ -334,6 +351,7 @@ def matches_sources(pages, incoming):
             and parent is not None
             and page.ref.offset == ref.offset
             and local_parent.size == parent.size
+            and local_parent.digest
             and local_parent.digest == parent.digest
         ):
             continue
@@ -402,7 +420,7 @@ def _prepare(worker, plan, claim, binding):
                 )
     check_local_sources()
     for name, tasks in pending_index.items():
-        for batch in _index_batches(worker, name, tasks):
+        for batch, _ in _index_batches(worker, name, tasks):
             digests = _content_digests(
                 (binding.adoption, claim.shards[role]) for role, _ in batch
             )

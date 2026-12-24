@@ -24,7 +24,12 @@ from vllm.v1.request import Request
 
 pytest.importorskip("hisparse_onload")
 from hisparse_onload import PageTransfer, open_store
-from hisparse_onload.testing import Buffer, NativeKVFixture, load_test_sdk
+from hisparse_onload.testing import (
+    Buffer,
+    ConfirmedKVFixture,
+    NativeKVFixture,
+    load_test_sdk,
+)
 
 
 @pytest.fixture(scope="module")
@@ -102,6 +107,10 @@ class Transport(NativeKVFixture):
         return {}
 
 
+class ConfirmedTransport(Transport, ConfirmedKVFixture):
+    pass
+
+
 def request(rid, length, params):
     return Request(
         rid,
@@ -126,10 +135,11 @@ class Pair:
         index_bytes=132,
         extent_pages=1,
         producer_format="compact",
+        transport=None,
         **decode_options,
     ):
         self.length = length
-        self.ds = Transport()
+        self.ds = transport if transport is not None else Transport()
         self.layout = PrefixLayout(
             (0, 4, ("kv",)),
             (1, index_rows, ("idx",)),
@@ -734,14 +744,50 @@ def test_failed_prebind_rolls_back_before_ack(sdk):
     assert not any(pair.ds.refcounts.values())
 
 
+@pytest.mark.parametrize("mode", ["worker", "client"])
+@pytest.mark.parametrize("different", [False, True])
+def test_pd_republishes_private_seal_and_compares_local_bytes(
+    sdk, monkeypatch, mode, different
+):
+    monkeypatch.setenv("HISPARSE_CONFIRM_CREATED", "1")
+    monkeypatch.setenv("HISPARSE_DECODE_IDENTITY", "1")
+    monkeypatch.setenv("HISPARSE_PRIVATE_DATA_RECEIPT", "0")
+    monkeypatch.setenv("HISPARSE_PRIVATE_TAIL_BYTES", "1048576")
+    monkeypatch.setenv("HISPARSE_ASYNC_SEAL_DEPTH", "2")
+    monkeypatch.setenv("HISPARSE_SEAL_BORROW", "1")
+    pair = Pair(sdk, mode=mode, length=8, transport=ConfirmedTransport())
+
+    def seal(worker, block, row):
+        source = worker.sources["kv"]
+        source.mirror(pair.kv, [(row, block * 4, 3)])
+        source.mirror(pair.kv, [(3, block * 4 + 3, 1)])
+        worker.guard.poll_seals(drain=True)
+        assert source.pages[block].ref.digest is None
+
+    pair.p.sources["kv"].release(1)
+    seal(pair.p, 1, 0)
+    receipt = pair.publish()
+    seal(pair.d, 11, int(different))
+    pair.d.indexers["idx"][15].fill_(19)
+    assert pair.load(receipt, computed=4) == ({"D"}, {"D"} if different else set())
+    pair.p.clean_handoffs()
+    pair.d.sources["kv"].close()
+    assert not any(pair.ds.refcounts.values())
+
+
 def test_pd_grants_cold_and_seal(sdk, monkeypatch):
     _cold_and_seal(sdk, monkeypatch, 1)
 
 
-def test_pd_extent_cold_and_seal(sdk, monkeypatch):
+@pytest.mark.parametrize(
+    "confirm,identity", [(False, False), (True, False), (True, True)]
+)
+def test_pd_extent_cold_and_seal(sdk, monkeypatch, confirm, identity):
     if os.getenv("HISPARSE_PD_CONFIG"):
         pytest.skip("use extent_pages in the live configuration")
-    _cold_and_seal(sdk, monkeypatch, 16)
+    monkeypatch.setenv("HISPARSE_PRIVATE_DATA_RECEIPT", "0")
+    monkeypatch.setenv("HISPARSE_DECODE_IDENTITY", str(int(identity)))
+    _cold_and_seal(sdk, monkeypatch, 16, confirm=confirm)
 
 
 def test_pd_extent_first_read_each_parent(sdk, monkeypatch):
@@ -750,11 +796,16 @@ def test_pd_extent_first_read_each_parent(sdk, monkeypatch):
     _cold_and_seal(sdk, monkeypatch, 3, "parent")
 
 
-def _cold_and_seal(sdk, monkeypatch, extent_pages, cold_kind="page"):
+def _cold_and_seal(sdk, monkeypatch, extent_pages, cold_kind="page", *, confirm=None):
     """Touch each logical history page once and read each newly sealed page."""
     config = os.getenv("HISPARSE_PD_CONFIG")
     device = torch.device(os.getenv("HISPARSE_TEST_DEVICE", "cpu"))
-    transport = Transport()
+    if confirm is not None:
+        monkeypatch.setenv("HISPARSE_CONFIRM_CREATED", str(int(confirm)))
+        monkeypatch.setenv("HISPARSE_SEAL_BORROW", str(int(confirm)))
+        transport = ConfirmedTransport()
+    else:
+        transport = Transport()
     ticket = uuid4().hex
     rows, pages, steps = 64, 128, 128
     if config:
@@ -808,7 +859,7 @@ def _cold_and_seal(sdk, monkeypatch, extent_pages, cold_kind="page"):
                     native_commit_bind=decode,
                     extent_pages=extent_pages,
                 )
-            tx = PageTransfer(store)
+            tx = PageTransfer(store, profile=True)
             source = SourceLayer(tx, rows, 584, blocks)
             index = torch.zeros((blocks, rows, 132), dtype=torch.uint8, device=device)
             stack.callback(store.release_native_reads)
@@ -817,12 +868,14 @@ def _cold_and_seal(sdk, monkeypatch, extent_pages, cold_kind="page"):
 
         p, d = worker(False), worker(True)
         ids = tuple(range(1, pages + 1))
+        index_ids = torch.arange(pages, device=device).remainder(251).to(torch.uint8)
+        p.indexers["idx"][1 : pages + 1, 0, 0] = index_ids
         values = (
             torch.arange(length + steps, device=device).remainder(251).to(torch.uint8)
         )
         data = values[:, None].expand(-1, 584).contiguous().view(-1, rows, 584)
         if device.type == "cuda":
-            torch.cuda.synchronize(device)
+            torch.accelerator.synchronize(device)
         start = perf_counter_ns()
         p.sources["kv"].mirror(data, [(0, rows, length)])
         mirrored = perf_counter_ns()
@@ -851,6 +904,7 @@ def _cold_and_seal(sdk, monkeypatch, extent_pages, cold_kind="page"):
         d.load({"D": decoder.plan(layout, "D", (dest, dest))})
         assert d.drain() == ({"D"}, set())
         accepted = perf_counter_ns()
+        assert torch.equal(d.indexers["idx"][1 : pages + 1, 0, 0], index_ids.flip(0))
         admission_sdk = d.transfer.store.profile_snapshot()
         p.clean_handoffs()
         assert not p.pd_tickets
@@ -887,6 +941,23 @@ def _cold_and_seal(sdk, monkeypatch, extent_pages, cold_kind="page"):
             ) == len(parents)
             assert len(transport.committed) == steps // rows
             assert not transport.unbound and not transport.grants
+            if confirm is not None:
+                prefill = p.transfer.store.profile_snapshot()
+                expected = length * (584 + 132)
+                if confirm:
+                    identity = os.getenv("HISPARSE_DECODE_IDENTITY") == "1"
+                    assert prefill["write_data_created_bytes"] == expected
+                    assert prefill.get("write_confirm_bytes", 0) == 0
+                    assert not prefill.get("write_decode_identity_keys", 0)
+                    decode = store.profile_snapshot()
+                    assert decode["write_data_created_bytes"] == steps * 584
+                    assert decode.get("write_decode_identity_keys", 0) == (
+                        steps // rows if identity else 0
+                    )
+                    assert d.transfer.stats()["seal_borrowed_bytes"] == steps * 584
+                else:
+                    assert prefill["write_confirm_bytes"] == expected
+                    assert d.transfer.stats()["seal_copy_bytes"] == steps * 584
         else:
             released = store.native_read_stats()
             print(
@@ -901,6 +972,8 @@ def _cold_and_seal(sdk, monkeypatch, extent_pages, cold_kind="page"):
                         "publish_pd_snapshot_ns": published - publishing,
                         "accept_pd_snapshot_ns": accepted - accepting,
                         "prefill_sdk": p.transfer.store.profile_snapshot(),
+                        "prefill_transfer": p.transfer.stats(),
+                        "decode_transfer": d.transfer.stats(),
                         "admission_sdk": admission_sdk,
                         "history_objects": len(parents),
                         "admitted": before,

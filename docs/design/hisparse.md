@@ -807,7 +807,7 @@ a private extent.
 | `HiSparseConnectorWorker.start_step` and `PageSourcePool.set_mirror_requests` | Scheduler's per-request row mirrors | The guard associates host blocks with the request that owns the written range. A block with ambiguous ownership stays independent. |
 | `SourceLayer.mirror` | Device row runs, including scattered physical blocks | The layer holds one range per aligned page. Only new complete pages from the same request and layer in this call can share an extent. |
 | `PageTransfer.write_extent` | A group of row-pair lists and one page stride | One immutable parent and a `PageSlice(parent,offset,size)` per block. The layer changes its table after the group and all other writes have succeeded. |
-| `request_handoff.publish` | Private source slices and indexer batches | An exclusive, complete, private extent transfers by reference. A partially shared or replaced extent exports only the selected bytes as independent objects. Indexer batches use `put_extent` after padding invalid rows with zeros. |
+| `request_handoff.publish` | Private source slices and indexer batches | An exclusive, complete, private extent transfers by reference. A partially shared or replaced extent exports only the selected bytes as independent objects. After padding invalid rows with zeros, a capable private writer borrows the drained indexer batch for `commit_extent`. Other writers retain `put_extent`. |
 | `_prepare` | Claimed role table and D block IDs | D validates local overlaps, restores indexers and prepares one grant per distinct required source parent. Local overlap may share a parent with an imported page. |
 | `SourceLayer.gather` | Misses as host row and hot-slot pairs | The SDK adds the slice offset to each page-relative interval. Several misses in a parent can use one physical binding. Client mode can skip local Worker submission after prebinding. Worker mode retains the local submission RPC. |
 
@@ -849,3 +849,29 @@ of main KV plus indexers and working storage. Check `logical_pages`,
 `history_objects`, `read_prebind_keys`, grants at release and both seal
 readbacks before taking a timing sample. Keep the logical workload fixed
 when comparing throughput. The parent sweep changes the working set.
+
+#### Confirmed writes and private decode seals
+
+With a capable SDK, `HISPARSE_CONFIRM_CREATED=1` allows standard volatile
+private writes to trust a positive per-object creation result. A duplicate
+or unknown result still requires confirmation. Keep the packed indexer
+batch alive and immutable from the D2H completion and padding pass until
+all of its extent commits finish. A failed commit releases its lease and
+stops publication.
+
+On a fully upgraded stack, test `HISPARSE_DECODE_IDENTITY=1` with native
+READ, `HISPARSE_SEAL_BORROW=1`, asynchronous private tails and
+`HISPARSE_PRIVATE_DATA_RECEIPT=0`. A completed private tail can use a
+unique object identity without a content digest. Chunked prefill can
+also complete a tail through this path. Before exporting such a page, P
+reads it into a digest-bearing private object. D compares overlapping
+local pages without digests by reading the authorized bytes. Public
+indexers still require a content digest.
+
+For a matched comparison, begin with all three optimization switches
+disabled, then enable creation results, borrowing and private identities
+in turn. Compare `prefill_sdk.write_confirm_bytes`,
+`sdk.write_decode_identity_keys` and `decode_transfer.seal_borrowed_bytes`.
+The 128-step private-tail test expects two identity seals when enabled.
+Keep identity mode disabled on mixed deployments and drain private pages
+before rollback.
