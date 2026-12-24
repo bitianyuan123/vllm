@@ -1003,6 +1003,7 @@ def test_datasystem_multipage_scheduler_to_first_sparse_read(record_property):
         assert isinstance(metadata, HiSparseConnectorMetadata)
         assert metadata.prefix_loads is not None
         imports = metadata.prefix_loads[request.request_id]
+        assert isinstance(imports, tuple)
         assert [page.key for page in imports] == list(keys[:3])
         sources, indexers, *_ = allocated.get_block_ids()
         assert [page.source_blocks for page in imports] == [(b,) for b in sources]

@@ -392,7 +392,7 @@ class SourceLayer:
                     padding,
                     stream=stream,
                 ).wait()
-            gather_scoped(reads, stream=stream)
+            gather_scoped(reads, stream=stream, disjoint=True)
 
     def gather_mask(
         self, destination, source_rows, destination_rows, mask, *, require_valid=False

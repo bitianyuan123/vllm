@@ -223,11 +223,12 @@ def publish(worker: PrefixWorker, plan: HandoffPlan):
                 with page.transfer.store.acquire_read(page.ref) as lease:
                     data = bytes(lease.view)
             entries[role] = scratch.store, scratch.put(role, data)
-        for name, tasks in pending_index.items():
-            for batch in _index_batches(worker, name, tasks):
-                refs = scratch.put_batch(batch)
-                for (role, _), ref in zip(batch, refs, strict=True):
-                    entries[role] = scratch.store, ref
+        if scratch is not None:
+            for name, tasks in pending_index.items():
+                for batch in _index_batches(worker, name, tasks):
+                    refs = scratch.put_batch(batch)
+                    for (role, _), ref in zip(batch, refs, strict=True):
+                        entries[role] = scratch.store, ref
         metadata = plan.metadata(worker)
         try:
             store.publish_request(plan.snapshot.ticket, entries, metadata)
@@ -267,7 +268,11 @@ def _prepare(worker, plan, claim, binding):
 
     from vllm.v1.hisparse.external_source import Page
 
-    if set(claim.shards) != {r[0] for r in plan.roles(worker)}:
+    layout = worker.layout
+    expected = len(layout.sources) * len(plan.sources) + len(layout.indexers) * len(
+        plan.indexers
+    )
+    if len(claim.shards) != expected:
         raise ValueError("Incomplete HiSparse P/D role table")
     reads, installed = [], []
     pending_index = {name: [] for name in worker.layout.indexers}
@@ -314,6 +319,13 @@ def _prepare(worker, plan, claim, binding):
                 if hashlib.sha256(data).hexdigest() != claim.shards[role].digest:
                     raise ValueError("D local indexer differs from P")
     gather_scoped(reads)
+    if getattr(worker.transfer.store, "native_read_prebind", "lazy") != "lazy":
+        first = (plan.local_tokens + layout.source_rows - 1) // layout.source_rows
+        binding.adoption.prepare_native_reads(
+            f"source/{name}/{q}"
+            for q in reversed(range(first, len(plan.sources)))
+            for name in layout.sources
+        )
     return installed
 
 

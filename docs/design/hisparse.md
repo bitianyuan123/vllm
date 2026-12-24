@@ -711,9 +711,9 @@ For a source block of B rows the valid bit mask is
 `(1 << min(B, length - q*B)) - 1`. Unwritten indexer values and scales are
 cleared independently. A restore clears invalid GPU destinations. Subsequent
 decode uses the existing sparse gather and the snapshot's reader. No request
-manifest lookup is issued per token. New or expired physical grants still
-need binding. Worker proxy reads retain their local RPC. An append uses CoW
-on the adopted tail. The final alias of the last installed source releases
+manifest lookup is issued per token. A previously unbound object still
+needs a physical grant. Worker proxy reads retain their local RPC. An append
+uses CoW on the adopted tail. The final alias of the last installed source releases
 local cache guards and the adoption, including private object cleanup.
 
 P can retire its metadata after ACK while D still reads. P checks up to two
@@ -726,14 +726,51 @@ cancelled ticket. A claimed ticket with an unknown D outcome requires
 reconciliation. This one-winner protocol provides no automatic failover,
 periodic decode checkpoints or output/sampler recovery.
 
+#### Physical read leases at admission
+
+Configure these options in D's `hisparse_source_store`. Keep
+`native_commit_bind=false` on P. P and D need a matching adapter and SDK.
+
+| Option | Effect |
+| --- | --- |
+| `request_index_format="compact"` | P uses the SDK's compact ordered role index. Use `"json"` for comparison. No physical address or CUDA pointer crosses the P/D boundary. |
+| `native_read_prebind="lazy"` | Default. Bind previously unseen objects on demand. |
+| `native_read_prebind="prefetch"` | Prepare grants for recent source pages within a positive `native_read_prebind_bytes` limit. This budget accounts for the full sizes of unique objects. It does not materialize their KV on D. |
+| `native_read_prebind="all"` | Prepare every imported main KV object before ACK. A nonzero byte limit is a hard admission check. A failure aborts the import. |
+| `native_commit_bind=true` | Trusted `native_read_mode="client"` only. Request a read grant with each private commit. Check installation counters. A committed object whose grant was declined still needs first-read binding. |
+
+`_prepare` validates source sizes, indexer layouts and local page digests.
+It restores the indexer before offering `source/{name}/{q}` to
+`adoption.prepare_native_reads`, newest page first across layers. It skips
+local D blocks and all indexers. A fully local request confirms an empty set.
+The SDK resolves each role to an immutable key and opens grants in D's own
+session. P's client ID, grant tokens and segment handles never transfer.
+The grant group survives an ambiguous ACK and source cloning. Abort or the
+last installed page alias releases it after reads have drained.
+
+On a miss, `SourceLayer.gather` resolves `(block, offset)` in `pages`.
+The trusted client can issue URMA READ on a valid binding without a local
+Worker RPC. Cold misses outside the budget can still bind. The Worker proxy
+always submits through A. Neither case removes index restoration, writes,
+reclamation or session recovery from accounting.
+
+Set `HISPARSE_PRIVATE_TAIL_BYTES` to cover the active mutable tails and
+`HISPARSE_ASYNC_SEAL_DEPTH` to bound outstanding seals. A D-local tail serves
+new rows until a complete page commits. The completion callback replaces
+the page reference. A reused source slot must drain the previous seal.
+The gather checks conflicting destination rows before allowing the shared
+adapter to batch inherited and sealed reads across intervening private tails
+(`HISPARSE_SCOPED_READS=1`, `HISPARSE_MERGE_TAILS=1`). Set the latter to
+zero for comparison.
+
 #### Component tests
 
 ```bash
 HISPARSE_PD_SDK_ROOT=/path/to/datasystem \
   python -m pytest --noconftest -q tests/v1/kv_connector/unit/test_hisparse_pd.py
 HISPARSE_PD_CONFIG=/path/to/store.json HISPARSE_TEST_DEVICE=cuda \
-  python -m pytest --noconftest -q tests/v1/kv_connector/unit/test_hisparse_pd.py \
-  -k connector_request_handoff
+  python -m pytest --noconftest -q -s tests/v1/kv_connector/unit/test_hisparse_pd.py \
+  -k 'connector_request_handoff or pd_grants_cold_and_seal'
 ```
 
 The first command uses CPU tensors and a memory transport with the specified
@@ -742,3 +779,15 @@ uses two independent connections, real connector scheduling and page I/O in
 one process. Use a test namespace. Retained public prefixes follow the normal
 store policy. Neither command measures model TTFT or substitutes for a run
 with two engine processes.
+
+For the field check use B089 only. Compare lazy, budgeted and full binding
+with identical endpoints and `HISPARSE_READ_POLICY=exact`. The cold test
+imports 128 private KV pages of 64 rows × 584 bytes. Step `i` reads a new
+page `(37*i) % 128`, the latest appended row and, after step zero, a fixed
+row across the intervening tail. Steps 64 and 128 drain the seal before
+immediate readback. Use a tail budget of 1048576 bytes and seal depth 2.
+Each run prints admission, decoded and released counters. Full prebind plus
+trusted commit binding must install both grants without new native BIND
+or READ RPCs during the loop. This excludes the two write publications.
+Releasing the layer must leave zero grant sets. The forced drains and
+per-row checks make this a correctness test, unsuitable for latency claims.

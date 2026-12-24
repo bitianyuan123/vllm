@@ -3,11 +3,14 @@
 """Exercise the real scheduler, page source and SDK with a memory KV transport."""
 
 import importlib.util
+import json
 import os
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 import torch
@@ -19,7 +22,7 @@ from vllm.v1.hisparse.request_handoff import RequestSnapshot
 from vllm.v1.request import Request
 
 pytest.importorskip("hisparse_onload")
-from hisparse_onload import PageTransfer
+from hisparse_onload import PageTransfer, open_store
 from hisparse_onload.testing import Buffer, NativeKVFixture, load_test_sdk
 
 
@@ -45,6 +48,32 @@ class Transport(NativeKVFixture):
     def __init__(self):
         super().__init__()
         self.intervals = []
+        self.grants = {}
+        self.prepared = []
+        self.committed = []
+        self.unbound = set()
+
+    def prepare_native_reads(self, mode, grant_set, keys, *, trusted=False):
+        assert trusted == (mode == "client")
+        assert all(k in self.objects for k in keys)
+        self.grants.setdefault(grant_set, set()).update(keys)
+        self.prepared.extend(keys)
+
+    def release_native_grants(self, grant_set, keys=None):
+        if keys and grant_set in self.grants:
+            self.grants[grant_set].difference_update(keys)
+            if self.grants[grant_set]:
+                return
+        self.grants.pop(grant_set, None)
+
+    def set_immutable_and_bind(
+        self, key, value, *, grant_set, trusted, durable=False, dependencies=()
+    ):
+        assert trusted
+        self.set_immutable(key, value, durable=durable, dependencies=dependencies)
+        self.grants.setdefault(grant_set, set()).add(key)
+        self.committed.append(key)
+        return True
 
     def supports_native_reads(self):
         return True
@@ -52,6 +81,9 @@ class Transport(NativeKVFixture):
     def native_read_intervals(self, mode, intervals, *, trusted):
         assert trusted == (mode == "client")
         self.intervals.append((mode, tuple(intervals)))
+        self.unbound.update(
+            k for k, _, _ in intervals if not any(k in g for g in self.grants.values())
+        )
 
         class Batch(list):
             native_calls = 1
@@ -81,7 +113,9 @@ def request(rid, length, params):
 
 
 class Pair:
-    def __init__(self, sdk, *, mode="off", cache=False, length=14, index_rows=4):
+    def __init__(
+        self, sdk, *, mode="off", cache=False, length=14, index_rows=4, **decode_options
+    ):
         self.length = length
         self.ds = Transport()
         self.layout = PrefixLayout(
@@ -92,8 +126,7 @@ class Pair:
             cache_prefixes=cache,
         )
 
-        def worker():
-            opts = {}
+        def worker(**opts):
             if mode != "off":
                 opts.update(
                     native_read_mode=mode,
@@ -106,7 +139,7 @@ class Pair:
             index = torch.zeros((64, index_rows, 132), dtype=torch.uint8)
             return PrefixWorker(self.layout, t, {"kv": layer}, {"idx": index}, 64)
 
-        self.p, self.d = worker(), worker()
+        self.p, self.d = worker(), worker(**decode_options)
         self.ps, self.dsched = (
             PrefixScheduler(self.p.transfer.store, self.layout),
             PrefixScheduler(self.d.transfer.store, self.layout),
@@ -255,12 +288,6 @@ def test_validate_pd_opt_in():
 @pytest.mark.parametrize("with_prefix", [False, True])
 def test_connector_request_handoff(sdk, with_prefix):
     """Set HISPARSE_PD_CONFIG to replace only the in-memory transport with DS."""
-    import json
-    from contextlib import ExitStack
-    from uuid import uuid4
-
-    from hisparse_onload import open_store
-
     from tests.v1.core.test_prefix_caching import (
         HISPARSE_BLOCK_SIZE,
         make_hisparse_kv_cache_manager,
@@ -290,11 +317,12 @@ def test_connector_request_handoff(sdk, with_prefix):
     device = torch.device(os.getenv("HISPARSE_TEST_DEVICE", "cpu"))
     with ExitStack() as stack:
 
-        def engine():
+        def engine(*, producer=False):
             if config:
-                store = open_store(
-                    json.loads(Path(config).read_text()), require_prefix_candidate=True
-                )
+                params = json.loads(Path(config).read_text())
+                if producer:
+                    params["native_commit_bind"] = False
+                store = open_store(params, require_prefix_candidate=True)
             else:
                 store = sdk.HiSparseStore(transport, 1 << 20)
             manager = make_hisparse_kv_cache_manager(
@@ -314,7 +342,7 @@ def test_connector_request_handoff(sdk, with_prefix):
             stack.callback(layer.close)
             return c, manager, prefix
 
-        p, pm, pw = engine()
+        p, pm, pw = engine(producer=True)
         d, dm, dw = engine()
         producer = request(
             "P", length, {"hisparse_pd": {"mode": "publish", "ticket": ticket}}
@@ -511,6 +539,10 @@ def test_pd_requires_explicit_snapshot_capable_path():
         kv_load_failure_policy="fail",
     )
     assert source_options(transfer) is opts
+    opts.update(hisparse_pd=False, hisparse_source_store={"native_read_prebind": "all"})
+    with pytest.raises(ValueError, match="requires hisparse_pd"):
+        source_options(transfer)
+    opts["hisparse_pd"] = True
     transfer.kv_load_failure_policy = "recompute"
     with pytest.raises(ValueError, match="kv_load_failure_policy=fail"):
         source_options(transfer)
@@ -518,3 +550,185 @@ def test_pd_requires_explicit_snapshot_capable_path():
     opts["hisparse_source_store"]["backend"] = "mooncake"
     with pytest.raises(ValueError, match="DataSystem"):
         source_options(transfer)
+
+
+@pytest.mark.parametrize("mode", ["worker", "client"])
+@pytest.mark.parametrize(
+    "policy,expected", [("all", [14, 13, 12]), ("prefetch", [14, 13])]
+)
+def test_pd_prebind_excludes_local_overlap_and_index(sdk, mode, policy, expected):
+    pair = Pair(
+        sdk,
+        mode=mode,
+        native_read_prebind=policy,
+        native_read_prebind_bytes=128 if policy == "prefetch" else 0,
+    )
+    receipt = pair.publish()
+    source = pair.d.sources["kv"]
+    source.mirror(pair.kv, [(0, 44, 4)])
+    pair.d.indexers["idx"][15].fill_(19)
+    assert pair.load(receipt, computed=4) == ({"D"}, set())
+    assert pair.ds.prepared == [source.pages[i].ref.key for i in expected]
+    pair.p.clean_handoffs()
+    source.clone([(14, 24)])
+    for i in (11, 12, 13, 14):
+        source.release(i)
+    assert pair.ds.grants
+    source.release(24)
+    assert not pair.ds.grants
+    source.close()
+
+
+def test_pd_all_local_still_confirms_empty_set(sdk):
+    pair = Pair(sdk, mode="client", native_read_prebind="all", length=16)
+    receipt = pair.publish()
+    source = pair.d.sources["kv"]
+    source.mirror(pair.kv, [(0, 44, 16)])
+    pair.d.indexers["idx"][15:19].fill_(19)
+    assert pair.load(receipt, computed=16) == (set(), set())
+    assert pair.p.transfer.store.request_status("t") == "acked"
+    assert not pair.ds.grants and not pair.ds.prepared
+    pair.p.clean_handoffs()
+    source.close()
+
+
+def test_failed_prebind_rolls_back_before_ack(sdk):
+    pair = Pair(sdk, mode="client", native_read_prebind="all")
+    receipt = pair.publish()
+    prepare = pair.ds.prepare_native_reads
+
+    def lost_reply(*args, **kwargs):
+        prepare(*args, **kwargs)
+        raise BufferError("interrupted prebind")
+
+    with patch.object(pair.ds, "prepare_native_reads", lost_reply):
+        assert pair.load(receipt) == ({"D"}, {"D"})
+    assert pair.ds.prepared and not pair.ds.grants
+    assert not pair.d.sources["kv"].pages
+    assert pair.p.transfer.store.request_status("t") == "aborted"
+    pair.p.clean_handoffs()
+    assert not any(pair.ds.refcounts.values())
+
+
+def test_pd_grants_cold_and_seal(sdk, monkeypatch):
+    """Touch one new historical object per step and read each newly sealed page."""
+    config = os.getenv("HISPARSE_PD_CONFIG")
+    device = torch.device(os.getenv("HISPARSE_TEST_DEVICE", "cpu"))
+    transport = Transport()
+    ticket = uuid4().hex
+    rows, pages, steps = 64, 128, 128
+    blocks = pages + steps // rows + 1
+    length = pages * rows
+    if not config:
+        monkeypatch.setenv("HISPARSE_READ_POLICY", "exact")
+        monkeypatch.setenv("HISPARSE_SCOPED_READS", "1")
+        monkeypatch.setenv("HISPARSE_MERGE_TAILS", "1")
+        monkeypatch.setenv("HISPARSE_PRIVATE_TAIL_BYTES", "1048576")
+        monkeypatch.setenv("HISPARSE_ASYNC_SEAL_DEPTH", "2")
+    layout = PrefixLayout(
+        (0, rows, ("kv",)),
+        (1, rows, ("idx",)),
+        ticket,
+        pd=True,
+        cache_prefixes=False,
+    )
+    with ExitStack() as stack:
+
+        def worker(decode):
+            if config:
+                params = json.loads(Path(config).read_text())
+                params.update(profile=True, namespace=ticket)
+                if not decode:
+                    params["native_commit_bind"] = False
+                store = open_store(params, require_prefix_candidate=True)
+            else:
+                store = sdk.HiSparseStore(
+                    transport,
+                    8 << 20,
+                    profile=True,
+                    integrity_mode="standard",
+                    native_read_mode="client",
+                    native_read_trusted=True,
+                    native_read_prebind="all",
+                    native_commit_bind=decode,
+                )
+            tx = PageTransfer(store)
+            source = SourceLayer(tx, rows, 584, blocks)
+            index = torch.zeros((blocks, rows, 132), dtype=torch.uint8, device=device)
+            stack.callback(store.release_native_reads)
+            stack.callback(source.close)
+            return PrefixWorker(layout, tx, {"kv": source}, {"idx": index}, blocks)
+
+        p, d = worker(False), worker(True)
+        ids = tuple(range(1, pages + 1))
+        values = (
+            torch.arange(length + steps, device=device).remainder(251).to(torch.uint8)
+        )
+        data = values[:, None].expand(-1, 584).contiguous().view(-1, rows, 584)
+        p.sources["kv"].mirror(data, [(0, rows, length)])
+        snapshot = RequestSnapshot.parse(
+            layout,
+            request(
+                "P", length, {"hisparse_pd": {"mode": "publish", "ticket": ticket}}
+            ),
+        )
+        p.pending = (snapshot.plan(layout, "P", (ids, ids)),)
+        p.flush()
+        p.sources["kv"].close()
+        decoder = RequestSnapshot.parse(
+            layout, request("D", length + 1, snapshot.receipt())
+        )
+        dest = ids[::-1]
+        d.load({"D": decoder.plan(layout, "D", (dest, dest))})
+        assert d.drain() == ({"D"}, set())
+        p.clean_handoffs()
+        assert not p.pd_tickets
+        layer = d.sources["kv"]
+        store = d.transfer.store
+        before = store.native_read_stats()
+        transport.unbound.clear()
+        transport.intervals.clear()
+        hot = torch.zeros((1, rows, 584), dtype=torch.uint8, device=device)
+        for i in range(steps):
+            q = (i * 37) % pages
+            source = dest[q] * rows + i % rows
+            latest = length + rows + i
+            layer.mirror(data, [(length + i, latest, 1)])
+            if (i + 1) % rows == 0:
+                layer.guard.poll_seals(drain=True)
+            plan = [(source, 0), (latest, 1)]
+            if i:
+                plan.append((dest[0] * rows, 2))
+            layer.gather(hot, plan)
+            if i:
+                assert torch.equal(hot[0, 2], data[0, 0])
+            assert torch.equal(hot[0, 0], data[q, i % rows])
+            assert torch.equal(hot[0, 1], data[pages + i // rows, i % rows])
+        after = store.native_read_stats()
+        layer.close()
+        if not config:
+            assert len(transport.intervals) == steps
+            assert sum(len(batch) for _, batch in transport.intervals) == 2 * steps + 1
+            assert len(transport.prepared) == pages
+            assert len(transport.committed) == steps // rows
+            assert not transport.unbound and not transport.grants
+        else:
+            released = store.native_read_stats()
+            print(
+                json.dumps(
+                    {
+                        "mode": store.native_read_mode,
+                        "admitted": before,
+                        "decoded": after,
+                        "released": released,
+                        "sdk": store.profile_snapshot(),
+                    }
+                )
+            )
+            if store.native_read_prebind == "all":
+                assert released["grant_sets"] == 0
+                assert store.profile_snapshot()["read_prebind_keys"] == pages
+                if store.native_commit_bind and d.transfer.tail_pool is not None:
+                    assert after["commit_bind_installed"] == steps // rows
+                    for name in ("binds", "rpc_calls"):
+                        assert after.get(name, 0) == before.get(name, 0), name
