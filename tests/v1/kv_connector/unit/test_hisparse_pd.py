@@ -8,6 +8,7 @@ import os
 import sys
 from contextlib import ExitStack
 from pathlib import Path
+from time import perf_counter_ns
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
@@ -820,7 +821,11 @@ def _cold_and_seal(sdk, monkeypatch, extent_pages, cold_kind="page"):
             torch.arange(length + steps, device=device).remainder(251).to(torch.uint8)
         )
         data = values[:, None].expand(-1, 584).contiguous().view(-1, rows, 584)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        start = perf_counter_ns()
         p.sources["kv"].mirror(data, [(0, rows, length)])
+        mirrored = perf_counter_ns()
         history = p.sources["kv"].pages
         parents = {
             getattr(page.ref, "parent", page.ref).key for page in history.values()
@@ -834,14 +839,19 @@ def _cold_and_seal(sdk, monkeypatch, extent_pages, cold_kind="page"):
             ),
         )
         p.pending = (snapshot.plan(layout, "P", (ids, ids)),)
+        publishing = perf_counter_ns()
         p.flush()
+        published = perf_counter_ns()
         p.sources["kv"].close()
         decoder = RequestSnapshot.parse(
             layout, request("D", length + 1, snapshot.receipt())
         )
         dest = ids[::-1]
+        accepting = perf_counter_ns()
         d.load({"D": decoder.plan(layout, "D", (dest, dest))})
         assert d.drain() == ({"D"}, set())
+        accepted = perf_counter_ns()
+        admission_sdk = d.transfer.store.profile_snapshot()
         p.clean_handoffs()
         assert not p.pd_tickets
         layer = d.sources["kv"]
@@ -885,6 +895,13 @@ def _cold_and_seal(sdk, monkeypatch, extent_pages, cold_kind="page"):
                         "mode": store.native_read_mode,
                         "cold_kind": cold_kind,
                         "logical_pages": pages,
+                        "extent_pages": width,
+                        "request_index_format": p.transfer.store.request_index_format,
+                        "mirror_ns": mirrored - start,
+                        "publish_pd_snapshot_ns": published - publishing,
+                        "accept_pd_snapshot_ns": accepted - accepting,
+                        "prefill_sdk": p.transfer.store.profile_snapshot(),
+                        "admission_sdk": admission_sdk,
                         "history_objects": len(parents),
                         "admitted": before,
                         "decoded": after,

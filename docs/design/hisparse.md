@@ -658,7 +658,7 @@ The two supported cache settings exercise different ownership rules.
 
 | Setting | Behavior |
 | --- | --- |
-| Prefix caching enabled | Joint public units reuse their source and index references. Local D hits must end at a joint unit boundary and their digests must match P. Locally shareable private blocks require an isolated copy. |
+| Prefix caching enabled | Joint public units reuse their source and index references. Local D hits must end at a joint unit boundary and their KV and indexer contents must match P. Locally shareable private blocks require an isolated copy. |
 | Prefix caching disabled | Private full pages can transfer their references directly. P writes unsealed tails and the indexer before committing the request root. |
 
 #### Request protocol
@@ -733,13 +733,13 @@ Configure these options in D's `hisparse_source_store`. Keep
 
 | Option | Effect |
 | --- | --- |
-| `request_index_format="compact"` | P uses the SDK's compact ordered role index. Use `"json"` for comparison. No physical address or CUDA pointer crosses the P/D boundary. |
+| `request_index_format="compact"` | The SDK writes HSP4 for extent slices and HSP2 otherwise. Use `"hsp3"` for legacy extent readers and `"json"` only for single objects. No physical address or CUDA pointer crosses the P/D boundary. |
 | `native_read_prebind="lazy"` | Default. Bind previously unseen objects on demand. |
 | `native_read_prebind="prefetch"` | Prepare grants for recent source pages within a positive `native_read_prebind_bytes` limit. This budget accounts for the full sizes of unique objects. It does not materialize their KV on D. |
 | `native_read_prebind="all"` | Prepare every imported main KV object before ACK. A nonzero byte limit is a hard admission check. A failure aborts the import. |
 | `native_commit_bind=true` | Trusted `native_read_mode="client"` only. Request a read grant with each private commit. Check installation counters. A committed object whose grant was declined still needs first-read binding. |
 
-`_prepare` validates source sizes, indexer layouts and local page digests.
+`_prepare` validates source sizes, indexer layouts and overlapping local bytes.
 It restores the indexer before offering `source/{name}/{q}` to
 `adoption.prepare_native_reads`, newest page first across layers. It skips
 local D blocks and all indexers. A fully local request confirms an empty set.
@@ -796,7 +796,7 @@ per-row checks make this a correctness test, unsuitable for latency claims.
 
 Set `extent_pages` in `hisparse_source_store` on P and D. The default
 `1` keeps a separate object for each page. Grouping requires
-`hisparse_pd=true`, staged DataSystem and `request_index_format="compact"`.
+`hisparse_pd=true`, staged DataSystem and either the default compact or legacy HSP3 format.
 For a private-history measurement, disable prefix caching in both engines.
 With prefix caching enabled the connector continues to publish reusable
 pages independently. A public manifest must never expose other pages from
@@ -806,10 +806,24 @@ a private extent.
 | --- | --- | --- |
 | `HiSparseConnectorWorker.start_step` and `PageSourcePool.set_mirror_requests` | Scheduler's per-request row mirrors | The guard associates host blocks with the request that owns the written range. A block with ambiguous ownership stays independent. |
 | `SourceLayer.mirror` | Device row runs, including scattered physical blocks | The layer holds one range per aligned page. Only new complete pages from the same request and layer in this call can share an extent. |
-| `PageTransfer.write_extent` | A group of row-pair lists and one page stride | One immutable parent and a `PageSlice(parent,offset,size,digest)` per block. The layer changes its table after the group and all other writes have succeeded. |
+| `PageTransfer.write_extent` | A group of row-pair lists and one page stride | One immutable parent and a `PageSlice(parent,offset,size)` per block. The layer changes its table after the group and all other writes have succeeded. |
 | `request_handoff.publish` | Private source slices and indexer batches | An exclusive, complete, private extent transfers by reference. A partially shared or replaced extent exports only the selected bytes as independent objects. Indexer batches use `put_extent` after padding invalid rows with zeros. |
-| `_prepare` | Claimed role table and D block IDs | D compares local page digests, restores indexers and prepares one grant per distinct required source parent. Local overlap may share a parent with an imported page. |
+| `_prepare` | Claimed role table and D block IDs | D validates local overlaps, restores indexers and prepares one grant per distinct required source parent. Local overlap may share a parent with an imported page. |
 | `SourceLayer.gather` | Misses as host row and hot-slot pairs | The SDK adds the slice offset to each page-relative interval. Several misses in a parent can use one physical binding. Client mode can skip local Worker submission after prebinding. Worker mode retains the local submission RPC. |
+
+With HSP4, a private slice has no content digest. At admission,
+`matches_sources` accepts identical references or equal immutable parent
+contents at the same offset and length. For other overlapping pages it
+compares existing digests or reads just the missing content through the
+authorized store. Batches fit D's read window. Each lease is released
+before comparing the next batch. Local indexer bytes are packed in P's
+layout before comparison. A mismatch or failed read stops installation
+before ACK. Nonlocal KV blocks only acquire a reference at this step.
+
+Upgrade readers and cleanup processes first. Use
+`request_index_format="hsp3"` on new writers while legacy readers remain.
+Drain outstanding HSP4 tickets before reverting reader versions. Keep
+the format fixed across retries of a single ticket.
 
 The actual group size is bounded by the prefill chunk, the requested page
 count, the write window and 64 MiB. A single remaining page uses the
@@ -818,6 +832,12 @@ the existing private tail and seal protocol. A clone increments
 `Page.users`. When the last alias of one slice retires, the extent owner
 drops one logical page. Only the last page closes the private scope. The
 adopted request lease survives through the final D alias and DMA drain.
+
+The live report records host elapsed time for `mirror_ns`,
+`publish_pd_snapshot_ns` and `accept_pd_snapshot_ns`. Compare
+`prefill_sdk` with the D-side `admission_sdk` counters before attributing
+a difference to steady-state READs. Mirror submission may overlap later
+work. These intervals exclude model prefill computation.
 
 Run `test_pd_grants_cold_and_seal` above with
 `HISPARSE_PD_COLD_KIND=page` to visit 128 distinct logical pages.
