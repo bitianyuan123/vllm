@@ -122,7 +122,9 @@ class Pair:
         cache=False,
         length=14,
         index_rows=4,
+        index_bytes=132,
         extent_pages=1,
+        producer_format="compact",
         **decode_options,
     ):
         self.length = length
@@ -135,7 +137,7 @@ class Pair:
             cache_prefixes=cache,
         )
 
-        def worker(**opts):
+        def worker(window_bytes=1 << 20, **opts):
             if extent_pages != 1:
                 opts["extent_pages"] = extent_pages
             if mode != "off":
@@ -145,12 +147,13 @@ class Pair:
                     owner_client=self.ds,
                     integrity_mode="standard",
                 )
-            t = PageTransfer(sdk.HiSparseStore(self.ds, 1 << 20, **opts))
+            t = PageTransfer(sdk.HiSparseStore(self.ds, window_bytes, **opts))
             layer = SourceLayer(t, 4, 16, 64)
-            index = torch.zeros((64, index_rows, 132), dtype=torch.uint8)
+            index = torch.zeros((64, index_rows, index_bytes), dtype=torch.uint8)
             return PrefixWorker(self.layout, t, {"kv": layer}, {"idx": index}, 64)
 
-        self.p, self.d = worker(), worker(**decode_options)
+        self.p = worker(request_index_format=producer_format)
+        self.d = worker(**decode_options)
         self.ps, self.dsched = (
             PrefixScheduler(self.p.transfer.store, self.layout),
             PrefixScheduler(self.d.transfer.store, self.layout),
@@ -430,18 +433,21 @@ def test_connector_request_handoff(sdk, with_prefix):
         assert source.pages[dst[-1]].valid == 63
 
 
+@pytest.mark.parametrize("extent_pages", [1, 3])
 @pytest.mark.parametrize("bad", ["prompt", "index", "source"])
-def test_local_prefix_mismatch(sdk, bad):
-    pair = Pair(sdk)
+def test_local_prefix_mismatch(sdk, bad, extent_pages):
+    pair = Pair(sdk, extent_pages=extent_pages)
     receipt = pair.publish()
     source = pair.d.sources["kv"]
-    source.mirror(pair.kv, [(int(bad == "source"), 44, 4)])
-    pair.d.indexers["idx"][15].fill_(40 if bad == "index" else 19)
-    local = source.pages[11]
+    source.mirror(pair.kv, [(0, 44, 4), (4 + int(bad == "source"), 48, 4)])
+    pair.d.indexers["idx"][15:17].fill_(19)
+    if bad == "index":
+        pair.d.indexers["idx"][16].fill_(40)
+    local = source.pages.copy()
     if bad == "prompt":
         pair.layout.identity = b"wrong model"
-    assert pair.load(receipt, computed=4) == ({"D"}, {"D"})
-    assert source.pages == {11: local}
+    assert pair.load(receipt, computed=8) == ({"D"}, {"D"})
+    assert source.pages == local and pair.d.transfer.store.window_used == 0
     if bad == "prompt":
         assert pair.p.transfer.store.request_status("t") == "offered"
         pair.p.cancel_handoffs(["t"])
@@ -468,6 +474,112 @@ def test_local_prefix_reuse(sdk):
     assert source.pages[11] is local and source.pages[14].valid == 3
     pair.p.clean_handoffs()
     source.close()
+
+
+@pytest.mark.parametrize("producer_format", ["compact", "hsp3"])
+@pytest.mark.parametrize("consumer_format", ["compact", "hsp3"])
+def test_extent_reuses_independent_local_pages(sdk, producer_format, consumer_format):
+    pair = Pair(
+        sdk,
+        mode="client",
+        extent_pages=3,
+        producer_format=producer_format,
+        request_index_format=consumer_format,
+    )
+    original = pair.p.sources["kv"].pages[1].ref
+    assert (original.digest is None) == (producer_format == "compact")
+    receipt = pair.publish()
+    source = pair.d.sources["kv"]
+    source.mirror(pair.kv, [(0, 44, 8)])
+    local = source.pages.copy()
+    pair.d.indexers["idx"][15:17].fill_(19)
+    pair.ds.intervals.clear()
+    assert pair.load(receipt, computed=8) == ({"D"}, set())
+    assert all(source.pages[i] is page for i, page in local.items())
+    assert source.pages[13].ref.parent == original.parent
+    assert pair.d.transfer.store.window_used == 0
+    reads = [
+        (offset, size)
+        for _, batch in pair.ds.intervals
+        for key, offset, size in batch
+        if key == original.parent.key
+    ]
+    assert reads == ([(0, 128)] if producer_format == "compact" else [])
+    pair.p.clean_handoffs()
+    source.close()
+    assert not any(pair.ds.refcounts.values())
+
+
+@pytest.mark.parametrize("computed,swapped", [(0, False), (12, False), (12, True)])
+def test_extent_reuse_checks_slice_position(sdk, computed, swapped):
+    pair = Pair(sdk, mode="client", extent_pages=3)
+    parent = pair.p.sources["kv"].pages[1].ref.parent
+    receipt = pair.publish()
+    if computed:
+        source = pair.d.sources["kv"]
+        runs = [(0, 48, 4), (4, 44, 4), (8, 52, 4)] if swapped else [(0, 44, computed)]
+        source.mirror(pair.kv, runs)
+        local = source.pages[11].ref.parent
+        assert local.key != parent.key and local.digest == parent.digest
+        assert source.pages[11].ref.offset == (64 if swapped else 0)
+        pair.d.indexers["idx"][15:18].fill_(19)
+    pair.ds.intervals.clear()
+    assert pair.load(receipt, computed=computed) == ({"D"}, {"D"} if swapped else set())
+    if not swapped:
+        assert all(
+            key != parent.key for _, batch in pair.ds.intervals for key, _, _ in batch
+        )
+    pair.p.clean_handoffs()
+    pair.d.sources["kv"].close()
+    assert not any(pair.ds.refcounts.values())
+
+
+@pytest.mark.parametrize("different", [False, True])
+def test_public_prefix_checks_private_extent_bytes(sdk, different):
+    pair = Pair(sdk, extent_pages=3, cache=True)
+    key = pair.layout.keys(range(4), "salt")[0]
+    pair.p.pending = (pair.layout.page(key, 0, ((1,), (5,)), "P"),)
+    pair.p.flush()
+    source = pair.d.sources["kv"]
+    source.mirror(pair.kv, [(int(different), 44, 8)])
+    pair.d.indexers["idx"][15].fill_(19)
+    local = source.pages[11]
+    assert local.ref.digest is None
+    check = pair.layout.page(key, 0, ((11,), (15,)), "D", verify_only=True)
+    pair.d.load({"D": [check]})
+    assert pair.d.drain() == ({"D"}, {"D"} if different else set())
+    assert source.pages[11] is local
+    pair.p.sources["kv"].close()
+    source.close()
+    assert not any(pair.ds.refcounts.values())
+
+
+@pytest.mark.parametrize("mode", ["client", "off"])
+def test_overlap_honors_decoder_window_and_aborts_if_full_read_required(sdk, mode):
+    pair = Pair(sdk, mode=mode, extent_pages=3, index_bytes=1, window_bytes=64)
+    original = pair.p.sources["kv"].pages[1].ref.parent
+    receipt = pair.publish()
+    source = pair.d.sources["kv"]
+    source.mirror(pair.kv, [(0, 44, 8)])
+    local = source.pages.copy()
+    pair.d.indexers["idx"][15:17].fill_(19)
+    pair.ds.intervals.clear()
+    result = pair.load(receipt, computed=8)
+    if mode == "client":
+        assert result == ({"D"}, set())
+        assert [
+            (offset, size)
+            for _, batch in pair.ds.intervals
+            for key, offset, size in batch
+            if key == original.key
+        ] == [(0, 64), (64, 64)]
+    else:
+        assert result == ({"D"}, {"D"})
+        assert source.pages == local
+    assert pair.d.transfer.store.window_used == 0
+    pair.p.clean_handoffs()
+    source.close()
+    assert not any(pair.ds.refcounts.values())
 
 
 def test_cache_and_active_dma_must_drain_before_final_release(sdk):

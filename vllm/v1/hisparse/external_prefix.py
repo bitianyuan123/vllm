@@ -21,6 +21,7 @@ from vllm.v1.hisparse.request_handoff import (
     HandoffPlan,
     RequestSnapshot,
     install,
+    matches_sources,
     publish,
 )
 from vllm.v1.hisparse.source_config import source_options, uses_external_prefix
@@ -451,6 +452,7 @@ class PrefixWorker:
 
         if shards.keys() != self.layout.shards:
             return False
+        local_sources = []
         for name in self.layout.sources:
             source = self.sources[name]
             for i, block in enumerate(page.source_blocks):
@@ -460,8 +462,9 @@ class PrefixWorker:
                     return False
                 if isinstance(local.ref, PrivateTail):
                     source.guard.poll_seals(drain=True)
-                if (ref.digest, ref.size) != (local.ref.digest, local.ref.size):
-                    return False
+                local_sources.append((local, ref))
+        if not matches_sources(local_sources, self.transfer.store):
+            return False
         for name in self.layout.indexers:
             for i, block in enumerate(page.index_blocks):
                 raw, physical, packed, pairs, size = self._index(name, block)

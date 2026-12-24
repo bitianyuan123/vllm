@@ -8,6 +8,7 @@ import hashlib
 import json
 from collections import Counter
 from dataclasses import dataclass
+from itertools import groupby
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -293,6 +294,55 @@ class _InstalledSnapshot:
         self.readers -= 1
 
 
+def _content_digests(items):
+    """Only read overlapping slices without a digest, one extent at a time."""
+
+    def extent(item):
+        store, ref = item
+        return None if ref.digest is not None else (store, ref.parent)
+
+    for key, group in groupby(items, extent):
+        if key is None:
+            yield from (ref.digest for _, ref in group)
+            continue
+        store, _ = key
+        refs = [ref for _, ref in group]
+        limit = max(1, store.window_bytes // refs[0].size)
+        for start in range(0, len(refs), limit):
+            leases = store.acquire_reads(refs[start : start + limit])
+            try:
+                digests = [hashlib.sha256(lease.view).hexdigest() for lease in leases]
+            finally:
+                for lease in leases:
+                    lease.release()
+            yield from digests
+
+
+def matches_sources(pages, incoming):
+    from hisparse_onload.private_tail import PrivateTail
+
+    compare = []
+    for page, ref in pages:
+        if isinstance(page.ref, PrivateTail) or page.ref.size != ref.size:
+            return False
+        if page.ref == ref:
+            continue
+        local_parent = getattr(page.ref, "parent", None)
+        parent = getattr(ref, "parent", None)
+        if (
+            local_parent is not None
+            and parent is not None
+            and page.ref.offset == ref.offset
+            and local_parent.size == parent.size
+            and local_parent.digest == parent.digest
+        ):
+            continue
+        compare.append((page, ref))
+    local = _content_digests((p.transfer.store, p.ref) for p, _ in compare)
+    remote = _content_digests((incoming, ref) for _, ref in compare)
+    return all(a == b for a, b in zip(local, remote, strict=True))
+
+
 def _prepare(worker, plan, claim, binding):
     from hisparse_onload.batch_groups import gather_scoped
 
@@ -305,6 +355,13 @@ def _prepare(worker, plan, claim, binding):
     if len(claim.shards) != expected:
         raise ValueError("Incomplete HiSparse P/D role table")
     reads, installed = [], []
+    local_sources = []
+
+    def check_local_sources():
+        if local_sources and not matches_sources(local_sources, binding.adoption):
+            raise ValueError("D local source differs from P")
+        local_sources.clear()
+
     pending_index = {name: [] for name in worker.layout.indexers}
     for role, name, q, block, source in plan.roles(worker):
         ref = claim.shards[role]
@@ -319,11 +376,11 @@ def _prepare(worker, plan, claim, binding):
             mask = (1 << valid) - 1
             if local:
                 page = layer.pages[block]
-                if (
-                    page.valid != mask
-                    or getattr(page.ref, "digest", None) != ref.digest
-                ):
+                if page.valid != mask:
                     raise ValueError("D local source differs from P")
+                local_sources.append((page, ref))
+                if len(local_sources) == 256:
+                    check_local_sources()
             else:
                 if block in layer.pages:
                     raise ValueError("HiSparse P/D target block still in use")
@@ -343,10 +400,14 @@ def _prepare(worker, plan, claim, binding):
                         (ref, raw, packed, physical, pairs),
                     )
                 )
+    check_local_sources()
     for name, tasks in pending_index.items():
         for batch in _index_batches(worker, name, tasks):
-            for role, data in batch:
-                if hashlib.sha256(data).hexdigest() != claim.shards[role].digest:
+            digests = _content_digests(
+                (binding.adoption, claim.shards[role]) for role, _ in batch
+            )
+            for (_, data), digest in zip(batch, digests, strict=True):
+                if hashlib.sha256(data).hexdigest() != digest:
                     raise ValueError("D local indexer differs from P")
     gather_scoped(reads)
     if getattr(worker.transfer.store, "native_read_prebind", "lazy") != "lazy":
