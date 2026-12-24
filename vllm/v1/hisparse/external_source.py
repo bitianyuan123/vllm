@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from functools import cached_property
-from itertools import count
+from itertools import count, groupby
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -19,7 +19,7 @@ from vllm.v1.hisparse.source_config import source_store_config as source_store_c
 if TYPE_CHECKING:
     from hisparse_onload import PageTransfer
     from hisparse_onload.private_tail import PrivateTail
-    from yr.datasystem.hisparse import ObjectRef, PrivateRequest
+    from yr.datasystem.hisparse import ObjectRef, PageSlice, PrivateRequest
 
     from vllm.config import VllmConfig
     from vllm.v1.hisparse.external_prefix import PrefixBinding
@@ -31,6 +31,25 @@ class TransferGuard:
         self.error = None
         self.undrained: dict | None = None
         self.exporter = exporter or HostPlanExporter()
+        self.mirror_requests = None
+        self.block_owners = {}
+
+    def request_blocks(self, page_rows):
+        if self.mirror_requests is None:
+            return None
+        if page_rows not in self.block_owners:
+            owners = {}
+            for request, runs in self.mirror_requests.items():
+                for run in runs:
+                    start = run.destination_start
+                    stop = start + run.num_rows
+                    for block in range(
+                        start // page_rows, (stop + page_rows - 1) // page_rows
+                    ):
+                        if owners.setdefault(block, request) != request:
+                            owners[block] = None
+            self.block_owners[page_rows] = owners
+        return self.block_owners[page_rows]
 
     @cached_property
     def writes(self):
@@ -61,12 +80,24 @@ class TransferGuard:
             self.error = error
 
 
+class _ExtentOwner:
+    def __init__(self, owner, pages):
+        self.owner = owner
+        self.store = owner.store
+        self.pages = self.live = pages
+
+    def close(self):
+        if self.live == 1:
+            self.owner.close()
+        self.live -= 1
+
+
 @dataclass
 class Page:
-    ref: ObjectRef | PrivateTail
+    ref: ObjectRef | PageSlice | PrivateTail
     transfer: PageTransfer
     valid: int
-    owner: PrivateRequest | None = None
+    owner: PrivateRequest | _ExtentOwner | None = None
     binding: PrefixBinding | _InstalledSnapshot | None = None
     users: int = 0
 
@@ -93,6 +124,10 @@ class SourceLayer:
             raise ValueError(
                 "DataSystem window_bytes must accommodate one sparse KV page"
             )
+        self.extent_pages = min(
+            getattr(transfer.store, "extent_pages", 1),
+            min(transfer.store.window_bytes, 64 << 20) // self.page_bytes,
+        )
         self.num_pages = num_pages
         self.pages: dict[int, Page] = {}
         self.retired = []
@@ -106,7 +141,7 @@ class SourceLayer:
     def mirror(self, source, runs, stream=None):
         check_host_io(source)
         self.guard.poll_seals()
-        changes = defaultdict(dict)
+        changes: dict[int, dict[int, int] | range] = {}
         for src, dst, count_rows in runs:
             if (
                 count_rows < 0
@@ -114,29 +149,68 @@ class SourceLayer:
                 or src + count_rows > source.shape[0] * source.shape[1]
             ):
                 raise IndexError("HiSparse mirror source is out of range")
-            for i in range(count_rows):
-                block, row = divmod(dst + i, self.page_rows)
+            while count_rows:
+                block, row = divmod(dst, self.page_rows)
                 self._check_page(block)
-                if changes[block].setdefault(row, src + i) != src + i:
-                    raise ValueError(
-                        "Different resident rows target the same source slot"
-                    )
+                step = min(count_rows, self.page_rows - row)
+                if step == self.page_rows and block not in changes:
+                    changes[block] = range(src, src + step)
+                else:
+                    active = changes.setdefault(block, {})
+                    if isinstance(active, range):
+                        active = changes[block] = dict(enumerate(active))
+                    for i in range(step):
+                        if active.setdefault(row + i, src + i) != src + i:
+                            raise ValueError(
+                                "Different resident rows target the same source slot"
+                            )
+                src += step
+                dst += step
+                count_rows -= step
         layout = self._tensor_layout(source)
         if changes:
             self._write(changes, self._raw(source), layout, stream)
+
+    def _extent_groups(self, changes):
+        if self.extent_pages < 2 or len(changes) < 2:
+            return
+
+        def owner(block):
+            if len(changes[block]) != self.page_rows or block in self.pages:
+                return None
+            owners = self.guard.request_blocks(self.page_rows)
+            return owners.get(block) if owners is not None else self.writer_id
+
+        for request, group in groupby(changes, owner):
+            if request is None:
+                continue
+            blocks = list(group)
+            for i in range(0, len(blocks) - 1, self.extent_pages):
+                yield blocks[i : i + self.extent_pages]
 
     def _write(self, changes, raw, layout, stream):
         from hisparse_onload import DrainError
         from hisparse_onload.private_tail import PrivateTail
 
-        pending = {}
+        pending: dict[
+            int,
+            tuple[PageTransfer, int, PrivateRequest | _ExtentOwner | None, str | None],
+        ] = {}
+
+        def row_pairs(rows):
+            if isinstance(rows, range):
+                return list(zip(rows, range(len(rows))))
+            return [(src, dst) for dst, src in rows.items()]
 
         def entries():
             for block, rows in changes.items():
+                if block in pending:
+                    continue
                 base = self.pages.get(block) if len(rows) < self.page_rows else None
-                written = 0
-                for row in rows:
-                    written |= 1 << row
+                if len(rows) == self.page_rows:
+                    written = self.full_mask
+                else:
+                    written = sum(1 << row for row in rows)
                 valid = written | (base.valid if base else 0)
                 append_only = (
                     base is not None
@@ -158,7 +232,7 @@ class SourceLayer:
                     except BaseException:
                         owner.close()
                         raise
-                pairs = [(src, dst) for dst, src in rows.items()]
+                pairs = row_pairs(rows)
                 op_id = f"{self.writer_id}-{next(self.sequence)}"
                 pending[block] = writer, valid, owner, op_id if defer else None
                 args = (op_id, raw, layout, self.layout, pairs, self.page_bytes)
@@ -180,12 +254,37 @@ class SourceLayer:
 
         try:
             with self.guard:
-                if len(changes) == 1:
+                refs = {}
+                for group in self._extent_groups(changes):
+                    owner = self.public.store.private_request()
+                    try:
+                        writer = self.public.for_store(owner.store)
+                    except BaseException:
+                        owner.close()
+                        raise
+                    holder = _ExtentOwner(owner, len(group))
+                    for block in group:
+                        pending[block] = writer, self.full_mask, holder, None
+                    pairs = [row_pairs(changes[block]) for block in group]
+                    slices = writer.write_extent(
+                        f"{self.writer_id}-{next(self.sequence)}",
+                        raw,
+                        layout,
+                        self.layout,
+                        pairs,
+                        self.page_bytes,
+                        stream=stream,
+                    )
+                    refs.update(zip(group, slices, strict=True))
+                remaining = len(changes) - len(refs)
+                if remaining == 1:
                     block, writer, args, options = next(entries())
-                    refs = {block: writer.write(*args, **options)}
-                else:
-                    refs = self.guard.writes.write_entries(
-                        self.public, entries(), self.page_bytes
+                    refs[block] = writer.write(*args, **options)
+                elif remaining:
+                    refs.update(
+                        self.guard.writes.write_entries(
+                            self.public, entries(), self.page_bytes
+                        )
                     )
         except DrainError:
             self.guard.undrained = pending
@@ -227,9 +326,10 @@ class SourceLayer:
             if page.owner is not None:
                 if not drained and getattr(page.ref, "complete", False):
                     self.guard.poll_seals(drain=True)
-                discard_cache = getattr(page.transfer, "discard_host_cache", None)
-                if discard_cache is not None:
-                    discard_cache()
+                if not isinstance(page.owner, _ExtentOwner) or page.owner.live == 1:
+                    discard_cache = getattr(page.transfer, "discard_host_cache", None)
+                    if discard_cache is not None:
+                        discard_cache()
                 page.owner.close()
             else:
                 page.binding.drop()
@@ -484,6 +584,11 @@ class PageSourcePool:
             if release is not None:
                 release()
             raise
+
+    def set_mirror_requests(self, requests):
+        if getattr(self.transfer.store, "extent_pages", 1) > 1:
+            self.guard.mirror_requests = requests
+            self.guard.block_owners.clear()
 
     def bind_prefix(self, config, caches, sources, kv_caches):
         from vllm.v1.hisparse.external_prefix import PrefixWorker

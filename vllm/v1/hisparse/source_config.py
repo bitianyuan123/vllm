@@ -83,6 +83,10 @@ def source_options(transfer: KVTransferConfig | None) -> dict[str, Any] | None:
         raise ValueError("Unknown HiSparse hisparse_indexer_mode.")
     if type(extra.get("hisparse_pd", False)) is not bool:
         raise ValueError("hisparse_pd must be a boolean")
+    if extra["hisparse_source_store"].get("extent_pages", 1) != 1 and not extra.get(
+        "hisparse_pd"
+    ):
+        raise ValueError("extent_pages requires hisparse_pd")
     if extra["hisparse_source_store"].get(
         "native_read_prebind", "lazy"
     ) != "lazy" and not extra.get("hisparse_pd"):

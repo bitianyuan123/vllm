@@ -32,7 +32,8 @@ def sdk():
         path = Path(root) / "python/yr/datasystem/hisparse.py"
         spec = importlib.util.spec_from_file_location("yr.datasystem.hisparse", path)
         module = importlib.util.module_from_spec(spec)
-        with patch.dict(sys.modules, {spec.name: module}):
+        with pytest.MonkeyPatch.context() as context:
+            context.setitem(sys.modules, spec.name, module)
             spec.loader.exec_module(module)
             yield module
     else:
@@ -114,7 +115,15 @@ def request(rid, length, params):
 
 class Pair:
     def __init__(
-        self, sdk, *, mode="off", cache=False, length=14, index_rows=4, **decode_options
+        self,
+        sdk,
+        *,
+        mode="off",
+        cache=False,
+        length=14,
+        index_rows=4,
+        extent_pages=1,
+        **decode_options,
     ):
         self.length = length
         self.ds = Transport()
@@ -127,6 +136,8 @@ class Pair:
         )
 
         def worker(**opts):
+            if extent_pages != 1:
+                opts["extent_pages"] = extent_pages
             if mode != "off":
                 opts.update(
                     native_read_mode=mode,
@@ -611,12 +622,43 @@ def test_failed_prebind_rolls_back_before_ack(sdk):
 
 
 def test_pd_grants_cold_and_seal(sdk, monkeypatch):
-    """Touch one new historical object per step and read each newly sealed page."""
+    _cold_and_seal(sdk, monkeypatch, 1)
+
+
+def test_pd_extent_cold_and_seal(sdk, monkeypatch):
+    if os.getenv("HISPARSE_PD_CONFIG"):
+        pytest.skip("use extent_pages in the live configuration")
+    _cold_and_seal(sdk, monkeypatch, 16)
+
+
+def test_pd_extent_first_read_each_parent(sdk, monkeypatch):
+    if os.getenv("HISPARSE_PD_CONFIG"):
+        pytest.skip("use HISPARSE_PD_COLD_KIND=parent")
+    _cold_and_seal(sdk, monkeypatch, 3, "parent")
+
+
+def _cold_and_seal(sdk, monkeypatch, extent_pages, cold_kind="page"):
+    """Touch each logical history page once and read each newly sealed page."""
     config = os.getenv("HISPARSE_PD_CONFIG")
     device = torch.device(os.getenv("HISPARSE_TEST_DEVICE", "cpu"))
     transport = Transport()
     ticket = uuid4().hex
     rows, pages, steps = 64, 128, 128
+    if config:
+        settings = json.loads(Path(config).read_text())
+        cold_kind = os.getenv("HISPARSE_PD_COLD_KIND", "page")
+        extent_pages = settings.get("extent_pages", 1)
+        if (
+            cold_kind == "parent"
+            and settings["window_bytes"] < extent_pages * rows * 584
+        ):
+            raise ValueError("parent sweep needs a full extent in the write window")
+    if cold_kind not in ("page", "parent") or not 1 <= extent_pages <= 128:
+        raise ValueError(
+            "cold tests require page or parent and 1..128 pages per extent"
+        )
+    if cold_kind == "parent":
+        pages *= extent_pages
     blocks = pages + steps // rows + 1
     length = pages * rows
     if not config:
@@ -651,6 +693,7 @@ def test_pd_grants_cold_and_seal(sdk, monkeypatch):
                     native_read_trusted=True,
                     native_read_prebind="all",
                     native_commit_bind=decode,
+                    extent_pages=extent_pages,
                 )
             tx = PageTransfer(store)
             source = SourceLayer(tx, rows, 584, blocks)
@@ -666,6 +709,12 @@ def test_pd_grants_cold_and_seal(sdk, monkeypatch):
         )
         data = values[:, None].expand(-1, 584).contiguous().view(-1, rows, 584)
         p.sources["kv"].mirror(data, [(0, rows, length)])
+        history = p.sources["kv"].pages
+        parents = {
+            getattr(page.ref, "parent", page.ref).key for page in history.values()
+        }
+        width = p.sources["kv"].extent_pages
+        assert len(parents) == (pages + width - 1) // width
         snapshot = RequestSnapshot.parse(
             layout,
             request(
@@ -690,7 +739,9 @@ def test_pd_grants_cold_and_seal(sdk, monkeypatch):
         transport.intervals.clear()
         hot = torch.zeros((1, rows, 584), dtype=torch.uint8, device=device)
         for i in range(steps):
-            q = (i * 37) % pages
+            q = (i * 37) % steps
+            if cold_kind == "parent":
+                q = q * extent_pages + i % extent_pages
             source = dest[q] * rows + i % rows
             latest = length + rows + i
             layer.mirror(data, [(length + i, latest, 1)])
@@ -709,7 +760,9 @@ def test_pd_grants_cold_and_seal(sdk, monkeypatch):
         if not config:
             assert len(transport.intervals) == steps
             assert sum(len(batch) for _, batch in transport.intervals) == 2 * steps + 1
-            assert len(transport.prepared) == pages
+            assert set(transport.prepared) == parents and len(
+                transport.prepared
+            ) == len(parents)
             assert len(transport.committed) == steps // rows
             assert not transport.unbound and not transport.grants
         else:
@@ -718,6 +771,9 @@ def test_pd_grants_cold_and_seal(sdk, monkeypatch):
                 json.dumps(
                     {
                         "mode": store.native_read_mode,
+                        "cold_kind": cold_kind,
+                        "logical_pages": pages,
+                        "history_objects": len(parents),
                         "admitted": before,
                         "decoded": after,
                         "released": released,
@@ -727,8 +783,120 @@ def test_pd_grants_cold_and_seal(sdk, monkeypatch):
             )
             if store.native_read_prebind == "all":
                 assert released["grant_sets"] == 0
-                assert store.profile_snapshot()["read_prebind_keys"] == pages
+                assert store.profile_snapshot()["read_prebind_keys"] == len(parents)
                 if store.native_commit_bind and d.transfer.tail_pool is not None:
                     assert after["commit_bind_installed"] == steps // rows
                     for name in ("binds", "rpc_calls"):
                         assert after.get(name, 0) == before.get(name, 0), name
+
+
+@pytest.mark.parametrize("mode", ["worker", "client"])
+def test_extent_transfers_parent_once_and_reads_slice_offsets(sdk, mode, monkeypatch):
+    monkeypatch.setenv("HISPARSE_READ_POLICY", "exact")
+    pair = Pair(sdk, mode=mode, native_read_prebind="all", extent_pages=3)
+    refs = [pair.p.sources["kv"].pages[i].ref for i in range(1, 5)]
+    parent = refs[0].parent
+    assert [ref.parent for ref in refs[:3]] == [parent] * 3
+    assert [ref.offset for ref in refs[:3]] == [0, 64, 128]
+    assert isinstance(refs[3], sdk.ObjectRef)
+    receipt = pair.publish()
+    source = pair.d.sources["kv"]
+    source.mirror(pair.kv, [(0, 44, 4)])
+    pair.d.indexers["idx"][15].fill_(19)
+    assert pair.load(receipt, computed=4) == ({"D"}, set())
+    assert pair.ds.prepared == [refs[3].key, parent.key]
+    assert source.pages[12].ref == refs[1]
+    assert source.pages[13].ref == refs[2]
+    assert torch.all(pair.d.indexers["idx"][15:18] == 19)
+    pair.ds.intervals.clear()
+    pair.ds.unbound.clear()
+    hot = torch.zeros_like(pair.kv)
+    source.gather(hot, [(49, 0), (54, 1)])
+    assert torch.equal(hot[0, :2], pair.kv.view(-1, 16)[[5, 10]])
+    assert sorted(x for _, batch in pair.ds.intervals for x in batch) == [
+        (parent.key, 80, 16),
+        (parent.key, 160, 16),
+    ]
+    assert not pair.ds.unbound
+    source.clone([(12, 23)])
+    source.mirror(pair.kv, [(1, 48, 1)])
+    source.gather(hot, [(48, 0), (92, 1)])
+    assert torch.equal(hot[0, :2], pair.kv.view(-1, 16)[[1, 4]])
+    source.close()
+    pair.p.clean_handoffs()
+    assert parent.key not in pair.ds.objects
+    assert not pair.ds.grants and not any(pair.ds.refcounts.values())
+
+
+def test_extent_isolation_across_scheduler_requests_and_cow(sdk):
+    from vllm.v1.hisparse.external_source import PageSourcePool
+    from vllm.v1.hisparse.types import HiSparseRowMirror
+
+    transport = Transport()
+    store = sdk.HiSparseStore(transport, 1 << 20, extent_pages=8)
+    pool = PageSourcePool(PageTransfer(store), SimpleNamespace())
+    layer = pool.bind_layer(torch.zeros((32, 4, 16), dtype=torch.uint8))
+    data = torch.arange(256, dtype=torch.uint8).view(4, 4, 16)
+    pool.set_mirror_requests(
+        {
+            "a": (HiSparseRowMirror((0,), 4, 8),),
+            "b": (HiSparseRowMirror((8,), 12, 8),),
+        }
+    )
+    with pytest.raises(ValueError, match="Different resident rows"):
+        layer.mirror(data, [(0, 4, 16), (1, 4, 1)])
+    assert not layer.pages
+    layer.mirror(data, [(0, 4, 16), (0, 4, 1)])
+    a, b = layer.pages[1].ref.parent, layer.pages[3].ref.parent
+    assert a != b and a.size == b.size == 128
+    layer.clone([(1, 9)])
+    layer.release(1)
+    layer.release(2)
+    assert a.key in transport.objects
+    layer.release(9)
+    assert a.key not in transport.objects and b.key in transport.objects
+    layer.close()
+    pool.close()
+    assert b.key not in transport.objects
+
+
+def test_extent_failure_does_not_publish_an_incomplete_group(sdk, monkeypatch):
+    pair = Pair(sdk, extent_pages=2, length=16)
+    source = pair.p.sources["kv"]
+    old = source.pages.copy()
+    original = PageTransfer.write_extent
+    calls = 0
+
+    def fail(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("second extent")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(PageTransfer, "write_extent", fail)
+    with pytest.raises(OSError, match="second extent"):
+        source.mirror(pair.kv, [(0, 20, 16)])
+    assert source.pages == old
+    source.close()
+    assert not any(pair.ds.refcounts.values())
+
+
+@pytest.mark.parametrize("public", [False, True])
+def test_extent_publication_never_exports_neighboring_slices(sdk, public):
+    pair = Pair(sdk, cache=public, extent_pages=3)
+    source = pair.p.sources["kv"]
+    parent = source.pages[1].ref.parent
+    if not public:
+        source.mirror(pair.kv, [(4, 8, 4)])
+    receipt = pair.publish()
+    assert parent.key not in pair.ds.objects
+    assert pair.load(receipt) == ({"D"}, set())
+    pair.p.clean_handoffs()
+    source = pair.d.sources["kv"]
+    assert all(isinstance(source.pages[i].ref, sdk.ObjectRef) for i in (11, 12, 13))
+    hot = torch.zeros_like(pair.kv)
+    source.gather(hot, [(44, 0), (48, 1), (52, 2)])
+    assert torch.equal(hot[0, :3], pair.kv[:3, 0])
+    source.close()
+    assert not any(pair.ds.refcounts.values())

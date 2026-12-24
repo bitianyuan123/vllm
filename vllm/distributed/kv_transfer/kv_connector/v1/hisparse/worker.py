@@ -522,6 +522,9 @@ class HiSparseConnectorWorker:
         for handle in self.kv_sharing_handles:
             handle.all_context_pages_on_device = metadata.all_context_pages_on_device
         if self.external_sources:
+            set_requests = getattr(self._source_pool, "set_mirror_requests", None)
+            if set_requests is not None:
+                set_requests(metadata.row_mirrors)
             self._release_source_blocks(metadata.released_sources)
         self._copy_host_blocks(metadata.host_cow_copies, previous_host_write_event)
         if self.prefix is not None:

@@ -791,3 +791,41 @@ trusted commit binding must install both grants without new native BIND
 or READ RPCs during the loop. This excludes the two write publications.
 Releasing the layer must leave zero grant sets. The forced drains and
 per-row checks make this a correctness test, unsuitable for latency claims.
+
+#### Request leases over grouped source pages
+
+Set `extent_pages` in `hisparse_source_store` on P and D. The default
+`1` keeps a separate object for each page. Grouping requires
+`hisparse_pd=true`, staged DataSystem and `request_index_format="compact"`.
+For a private-history measurement, disable prefix caching in both engines.
+With prefix caching enabled the connector continues to publish reusable
+pages independently. A public manifest must never expose other pages from
+a private extent.
+
+| Call | Input | Output and lifetime |
+| --- | --- | --- |
+| `HiSparseConnectorWorker.start_step` and `PageSourcePool.set_mirror_requests` | Scheduler's per-request row mirrors | The guard associates host blocks with the request that owns the written range. A block with ambiguous ownership stays independent. |
+| `SourceLayer.mirror` | Device row runs, including scattered physical blocks | The layer holds one range per aligned page. Only new complete pages from the same request and layer in this call can share an extent. |
+| `PageTransfer.write_extent` | A group of row-pair lists and one page stride | One immutable parent and a `PageSlice(parent,offset,size,digest)` per block. The layer changes its table after the group and all other writes have succeeded. |
+| `request_handoff.publish` | Private source slices and indexer batches | An exclusive, complete, private extent transfers by reference. A partially shared or replaced extent exports only the selected bytes as independent objects. Indexer batches use `put_extent` after padding invalid rows with zeros. |
+| `_prepare` | Claimed role table and D block IDs | D compares local page digests, restores indexers and prepares one grant per distinct required source parent. Local overlap may share a parent with an imported page. |
+| `SourceLayer.gather` | Misses as host row and hot-slot pairs | The SDK adds the slice offset to each page-relative interval. Several misses in a parent can use one physical binding. Client mode can skip local Worker submission after prebinding. Worker mode retains the local submission RPC. |
+
+The actual group size is bounded by the prefill chunk, the requested page
+count, the write window and 64 MiB. A single remaining page uses the
+ordinary write API. A D append never waits to fill an extent. It retains
+the existing private tail and seal protocol. A clone increments
+`Page.users`. When the last alias of one slice retires, the extent owner
+drops one logical page. Only the last page closes the private scope. The
+adopted request lease survives through the final D alias and DMA drain.
+
+Run `test_pd_grants_cold_and_seal` above with
+`HISPARSE_PD_COLD_KIND=page` to visit 128 distinct logical pages.
+Set `HISPARSE_PD_COLD_KIND=parent` to visit 128 distinct physical
+history objects in 128 steps. The latter uses `128 * extent_pages` pages
+and requires `window_bytes >= 37376 * extent_pages`. Both variants accept
+1 to 128 pages per extent. For 128 the second variant allocates 584 MiB
+of main KV plus indexers and working storage. Check `logical_pages`,
+`history_objects`, `read_prebind_keys`, grants at release and both seal
+readbacks before taking a timing sample. Keep the logical workload fixed
+when comparing throughput. The parent sweep changes the working set.

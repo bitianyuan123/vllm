@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -177,11 +178,21 @@ def publish(worker: PrefixWorker, plan: HandoffPlan):
     from hisparse_onload.private_tail import PrivateTail
 
     from vllm.v1.hisparse.external_prefix import PrefixBinding
+    from vllm.v1.hisparse.external_source import _ExtentOwner
 
     worker.guard.poll_seals(drain=True)
     store, layout = worker.transfer.store, worker.layout
     entries = {}
     pending_index = {name: [] for name in layout.indexers}
+    extent_pages = getattr(store, "extent_pages", 1)
+    complete = Counter()
+    drained = set()
+    if extent_pages > 1 and not layout.cache_prefixes:
+        for layer in worker.sources.values():
+            for block in plan.sources:
+                page = layer.pages[block]
+                if isinstance(page.owner, _ExtentOwner) and page.users == 1:
+                    complete[page.owner] += 1
     scratch = None
     try:
         for role, name, q, block, source in plan.roles(worker):
@@ -199,8 +210,14 @@ def publish(worker: PrefixWorker, plan: HandoffPlan):
                 exclusive = page.users == 1 and (
                     not layout.cache_prefixes or valid < rows
                 )
+                if isinstance(page.owner, _ExtentOwner):
+                    exclusive = complete[page.owner] == page.owner.pages
                 if exclusive and page.owner and not isinstance(page.ref, PrivateTail):
-                    page.transfer.discard_host_cache()
+                    if not isinstance(page.owner, _ExtentOwner):
+                        page.transfer.discard_host_cache()
+                    elif page.owner not in drained:
+                        page.transfer.discard_host_cache()
+                        drained.add(page.owner)
                     entries[role] = page.transfer.store, page.ref
                     continue
             elif unit < (worker.verified_pages.get(plan.request_id) or 0):
@@ -226,9 +243,22 @@ def publish(worker: PrefixWorker, plan: HandoffPlan):
         if scratch is not None:
             for name, tasks in pending_index.items():
                 for batch in _index_batches(worker, name, tasks):
-                    refs = scratch.put_batch(batch)
-                    for (role, _), ref in zip(batch, refs, strict=True):
-                        entries[role] = scratch.store, ref
+                    if extent_pages == 1:
+                        refs = scratch.put_batch(batch)
+                        for (role, _), ref in zip(batch, refs, strict=True):
+                            entries[role] = scratch.store, ref
+                        continue
+                    limit = max(1, min(extent_pages, (64 << 20) // len(batch[0][1])))
+                    for i in range(0, len(batch), limit):
+                        group = batch[i : i + limit]
+                        if len(group) == 1:
+                            refs = scratch.put_batch(group)
+                        else:
+                            refs = scratch.put_extent(
+                                group[0][0], [data for _, data in group]
+                            )
+                        for (role, _), ref in zip(group, refs, strict=True):
+                            entries[role] = scratch.store, ref
         metadata = plan.metadata(worker)
         try:
             store.publish_request(plan.snapshot.ticket, entries, metadata)
