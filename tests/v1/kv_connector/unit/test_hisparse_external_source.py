@@ -203,6 +203,46 @@ class TestExternalSource(unittest.TestCase):
         self.assertEqual(tx.store.window_used, 0)
 
     @patch.dict(
+        os.environ,
+        HISPARSE_PRIVATE_TAIL_BYTES="256",
+        HISPARSE_ASYNC_SEAL_DEPTH="2",
+        HISPARSE_ASYNC_SEAL_WORKERS="2",
+    )
+    def test_release_and_share_do_not_drain_an_unrelated_store(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.testing import NativeKVFixture, fixture_store
+
+        started, allow = Event(), Event()
+
+        class BlockFirstSeal(NativeKVFixture):
+            def set_immutable(self, key, value, **options):
+                if not started.is_set():
+                    started.set()
+                    if not allow.wait(5):
+                        raise TimeoutError("first seal was not released")
+                super().set_immutable(key, value, **options)
+
+        tx = PageTransfer(fixture_store(1024, client=BlockFirstSeal()), profile=True)
+        source = self.layer(tx)
+        rows = torch.arange(128, dtype=torch.uint8).reshape(2, 4, 16)
+        source.mirror(rows, [(0, 4, 3), (4, 8, 3)])
+        try:
+            source.mirror(rows, [(3, 7, 1)])
+            self.assertTrue(started.wait(5))
+            source.mirror(rows, [(7, 11, 1)])
+            public = source.share(2, "second")
+            source.release(2)
+            with tx.store.acquire_read(public) as read:
+                self.assertEqual(bytes(read.view), bytes(range(64, 128)))
+            self.assertTrue(source.pages[1].ref.complete)
+            self.assertEqual(tx.stats()["seal_confirmed"], 1)
+        finally:
+            allow.set()
+        source.release(1)
+        self.assertEqual(tx.stats()["seal_confirmed"], 2)
+        self.assertEqual(tx.store.window_used, 0)
+
+    @patch.dict(
         os.environ, HISPARSE_PRIVATE_TAIL_BYTES="128", HISPARSE_ASYNC_SEAL_DEPTH="2"
     )
     def test_shared_or_overwritten_tail_cannot_defer(self):

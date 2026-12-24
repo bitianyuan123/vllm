@@ -1078,8 +1078,13 @@ class HiSparseRuntime:
             ] = []
 
     def _swap_rows(
-        self, shared_rows: slice, req_id_per_token: torch.Tensor, first_request: int
-    ) -> None:
+        self,
+        shared_rows: slice,
+        req_id_per_token: torch.Tensor,
+        first_request: int,
+        followers: Sequence[HiSparseRuntime] = (),
+    ) -> bool:
+        """Return whether this swap also staged all follower layers."""
         hot = self.hot
         shared = self.index_group.shared_topk
         if self.external_source is not None:
@@ -1096,12 +1101,18 @@ class HiSparseRuntime:
                             else None
                         ),
                     )
+                if followers:
+                    batch = getattr(self.external_source, "gather_layers", None)
+                    if callable(batch):
+                        targets = ((r.external_source, r.hot.cache) for r in followers)
+                        if batch(hot.cache, plans[key], targets) is True:
+                            return True
                 self.external_source.gather(hot.cache, plans[key])
             except Exception:
                 if not self.external_source.poisoned:
                     self.index_group.device_global_indices.fill_(-1)
                 raise
-            return
+            return False
         self.cache_ops.hisparse_gather_compact(
             self.host_cache,
             hot.cache,
@@ -1109,6 +1120,7 @@ class HiSparseRuntime:
             shared.swap_device_physical_rows[shared_rows],
             shared.swap_counts[shared_rows],
         )
+        return False
 
     def _resolve_and_stage_group(
         self,
@@ -1144,13 +1156,17 @@ class HiSparseRuntime:
                 attention_indices_out=attention_indices_out,
                 valid_counts_out=valid_counts_out,
             )
-            runtimes = [self]
-            if device_handle.forward.prefetch_decode_group:
-                runtimes.extend(group.followers)
-            for runtime in runtimes:
-                runtime._swap_rows(
-                    shared_rows, req_id_per_token, device_handle.forward.request_offset
-                )
+            forward = device_handle.forward
+            followers = group.followers if forward.prefetch_decode_group else ()
+            batched = self._swap_rows(
+                shared_rows, req_id_per_token, forward.request_offset, followers
+            )
+            self._mark_staged(group.copy_stream)
+            for runtime in followers:
+                if not batched:
+                    runtime._swap_rows(
+                        shared_rows, req_id_per_token, forward.request_offset
+                    )
                 runtime._mark_staged(group.copy_stream)
 
     def _stage_this_layer(

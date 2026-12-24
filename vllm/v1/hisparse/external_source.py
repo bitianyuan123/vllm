@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from functools import cached_property
@@ -65,10 +66,13 @@ class TransferGuard:
                 f"({held} pending page writes retained)"
             ) from self.error
 
-    def poll_seals(self, *, drain=False):
+    def poll_seals(self, *, drain=False, store=None):
         pipeline = vars(self).get("writes")
         if pipeline is not None and pipeline.seals.depth:
-            pipeline.seals.poll(drain=drain)
+            if store is not None and hasattr(pipeline.seals, "drain_store"):
+                pipeline.seals.drain_store(store)
+            else:
+                pipeline.seals.poll(drain=drain or store is not None)
 
     def __enter__(self):
         self.check()
@@ -114,6 +118,12 @@ class SourceLayer:
         from hisparse_onload import RowLayout
 
         self.public = transfer
+        self.batch_layers = (
+            os.getenv("HISPARSE_BATCH_SHARED_LAYERS") == "1"
+            and transfer.scoped_reads
+            and transfer.host_cache is None
+            and transfer.staged_cache is None
+        )
         self.guard = guard if guard is not None else TransferGuard()
         self.layout = RowLayout.linear(page_rows, row_bytes)
         self.row_bytes = row_bytes
@@ -325,7 +335,7 @@ class SourceLayer:
             page = self.retired[-1]
             if page.owner is not None:
                 if not drained and getattr(page.ref, "complete", False):
-                    self.guard.poll_seals(drain=True)
+                    self.guard.poll_seals(store=page.transfer.store)
                 if not isinstance(page.owner, _ExtentOwner) or page.owner.live == 1:
                     discard_cache = getattr(page.transfer, "discard_host_cache", None)
                     if discard_cache is not None:
@@ -378,8 +388,8 @@ class SourceLayer:
         self._replace(block, Page(ref, self.public, self.full_mask, binding=binding))
 
     def share(self, block: int, op_id: str) -> ObjectRef:
-        self.guard.poll_seals(drain=True)
         page = self.pages[block]
+        self.guard.poll_seals(store=page.transfer.store)
         if page.valid != self.full_mask:
             raise ValueError("Cannot publish a partially written HiSparse source")
         if page.owner is None:
@@ -426,7 +436,29 @@ class SourceLayer:
         ] * tensor.shape[2]
         return torch.as_strided(tensor, (length,), (1,)).view(torch.uint8)
 
+    def gather_layers(self, destination, pairs, followers) -> bool:
+        """Share one validated plan and read batch across compatible destinations."""
+        if not self.batch_layers:
+            return False
+        followers = tuple(followers)
+        for source, tensor in followers:
+            if (
+                not isinstance(source, SourceLayer)
+                or source.guard is not self.guard
+                or source.public is not self.public
+                or source.page_rows != self.page_rows
+                or tensor.shape[:2] != destination.shape[:2]
+                or tensor.device != destination.device
+            ):
+                return False
+            check_host_io(tensor)
+        self._gather(destination, pairs, None, True, followers)
+        return True
+
     def gather(self, destination, pairs, stream=None, *, require_valid=True):
+        self._gather(destination, pairs, stream, require_valid, ())
+
+    def _gather(self, destination, pairs, stream, require_valid, followers):
         from hisparse_onload.private_tail import PrivateTail
 
         check_host_io(destination)
@@ -465,21 +497,26 @@ class SourceLayer:
             by_page[block, request_slot].append((row, dst))
         if not by_page and not padding:
             return
-        layout = self._tensor_layout(destination)
-        raw = self._raw(destination)
         from hisparse_onload.batch_groups import gather_scoped
 
         reads = []
-        for (block, request_slot), rows in by_page.items():
-            page = self.pages[block]
-            item = (page.ref, raw, self.layout, layout, rows)
-            reads.append(
-                (
-                    page.ref if isinstance(page.ref, PrivateTail) else page.transfer,
-                    str(request_slot) if request_slot is not None else None,
-                    item,
+        for source, tensor in ((self, destination), *followers):
+            layout = source._tensor_layout(tensor)
+            raw = source._raw(tensor)
+            for (block, request_slot), rows in by_page.items():
+                page = source.pages[block]
+                if (
+                    source is not self
+                    and page.valid != source.full_mask
+                    and any(not page.valid & (1 << row) for row, _ in rows)
+                ):
+                    raise ValueError("Decode requested an unwritten HiSparse row")
+                item = (page.ref, raw, source.layout, layout, rows)
+                reader = (
+                    page.ref if isinstance(page.ref, PrivateTail) else page.transfer
                 )
-            )
+                request = str(request_slot) if request_slot is not None else None
+                reads.append((reader, request, item))
         with self.guard:
             if padding:
                 from hisparse_onload import RowLayout, gather_rows
@@ -492,7 +529,7 @@ class SourceLayer:
                     padding,
                     stream=stream,
                 ).wait()
-            gather_scoped(reads, stream=stream, disjoint=True)
+            gather_scoped(reads, stream=stream, disjoint=not followers)
 
     def gather_mask(
         self, destination, source_rows, destination_rows, mask, *, require_valid=False

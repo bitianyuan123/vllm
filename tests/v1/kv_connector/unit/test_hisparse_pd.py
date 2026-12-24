@@ -107,6 +107,51 @@ class Transport(NativeKVFixture):
         return {}
 
 
+@pytest.mark.parametrize("mode", ["worker", "client"])
+def test_shared_layer_batch_preserves_per_request_rows(sdk, monkeypatch, mode):
+    from vllm.v1.hisparse.external_source import PageSourcePool
+    from vllm.v1.hisparse.plan_export import HostPlanExporter
+
+    monkeypatch.setenv("HISPARSE_BATCH_SHARED_LAYERS", "1")
+    endpoint = Transport()
+    store = sdk.HiSparseStore(
+        endpoint,
+        4096,
+        native_read_mode=mode,
+        native_read_trusted=mode == "client",
+        integrity_mode="standard",
+    )
+    pool = PageSourcePool(PageTransfer(store, profile=True), HostPlanExporter())
+    data = torch.arange(256, dtype=torch.uint8).reshape(2, 2, 4, 16)
+    hot = torch.full_like(data, 255)
+    with ExitStack() as cleanup:
+        cleanup.callback(pool.close)
+        layers = []
+        for i in range(2):
+            source = pool.bind_layer(torch.empty((8, 4, 16), dtype=torch.uint8))
+            cleanup.callback(source.close)
+            source.mirror(data[i], [(0, 4, 8)])
+            layers.append(source)
+
+        plan = [(4, 1, 12), (9, 6, 31)]
+        followers = [(layers[1], hot[:, 1])]
+        assert layers[0].gather_layers(hot[:, 0], plan, followers)
+        assert len(endpoint.intervals) == 1
+        assert sum(n for _, _, n in endpoint.intervals[0][1]) == 64
+        assert pool.stats()["read_scoped_multi_target_chunks"] == 1
+        assert pool.stats()["read_scoped_multi_targets"] == 2
+        assert torch.equal(hot[0, :, 1], data[:, 0, 0])
+        assert torch.equal(hot[1, :, 2], data[:, 1, 1])
+        assert store.window_used == 0
+
+        layers[1].release(2)
+        hot.fill_(255)
+        with pytest.raises(KeyError):
+            layers[0].gather_layers(hot[:, 0], plan, followers)
+        assert len(endpoint.intervals) == 1
+        assert torch.all(hot == 255)
+
+
 class ConfirmedTransport(Transport, ConfirmedKVFixture):
     pass
 

@@ -461,7 +461,7 @@ class PrefixWorker:
                 if local is None or local.valid != source.full_mask:
                     return False
                 if isinstance(local.ref, PrivateTail):
-                    source.guard.poll_seals(drain=True)
+                    source.guard.poll_seals(store=local.transfer.store)
                 local_sources.append((local, ref))
         if not matches_sources(local_sources, self.transfer.store):
             return False

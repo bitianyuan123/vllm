@@ -644,6 +644,40 @@ policy only allows the model and compilation combinations validated in
 graph and no-round-trip properties of the original pinned path do not extend
 to arbitrary providers or device misses.
 
+### Batching across requests and layers
+
+A layer already passes the misses of all active requests to
+`gather_scoped`. In an index group, the leader and its followers can still
+issue successive reads for the same plan. Set
+`HISPARSE_BATCH_SHARED_LAYERS=1` before worker startup to let the built-in
+provider combine these layer reads. The default is 0. This requires
+`HISPARSE_SCOPED_READS=1` (the native READ default), a common transfer and
+guard, compatible row geometry and no host or staged page cache.
+
+During `prefetch_decode_group`, the runtime can call
+`gather_layers(destination, pairs, followers)` on the leader. Each follower
+supplies a source and destination. Only an explicit True indicates that the
+provider staged the whole group. Other providers can omit this method.
+When declining a group the provider must leave every destination untouched.
+Exceptions invalidate the shared residency plan. An undrained DMA still
+requires worker restart.
+
+The page source validates each layer's page and mask before I/O, retains
+each request's read scope and uses the active copy stream. Distinct or
+interleaved hot tensors keep their own offsets and block strides. Each
+layer's ready event is recorded after the group succeeds. Bounded windows,
+private tails and backend limits may split a group. No background thread
+launches CUDA work.
+
+Compare 0 and 1 with at least two requests and two layers sharing one
+index. Keep the same miss positions, acquired bytes and output checks.
+With `HISPARSE_PROFILE=1`, inspect `read_scoped_multi_target_chunks` and
+`read_scoped_multi_targets` alongside actual SDK call counts, native READ
+posts, per-layer submission time and p99. A single-layer replay does not
+exercise this optimization. The CPU regression
+`test_shared_layer_batch_preserves_per_request_rows` covers both submission
+modes, distinct scope contents, interleaved targets and a missing page.
+
 ### DataSystem P/D request snapshots
 
 Set `hisparse_pd=true` next to `hisparse_source_store` in the standalone
@@ -757,8 +791,15 @@ reclamation or session recovery from accounting.
 Set `HISPARSE_PRIVATE_TAIL_BYTES` to cover the active mutable tails and
 `HISPARSE_ASYNC_SEAL_DEPTH` to bound outstanding seals. A D-local tail serves
 new rows until a complete page commits. The completion callback replaces
-the page reference. A reused source slot must drain the previous seal.
-The gather checks conflicting destination rows before allowing the shared
+the page reference. Releasing the last reference, publishing a public
+page or handing off a completed tail waits for the owning store via
+`DeferredSeals.drain_store`. A different private store may still be
+committing. Worker shutdown, old adapters and observed seal failures
+retain full draining. With one seal worker an earlier slow commit can
+still delay later jobs. Compare `HISPARSE_ASYNC_SEAL_WORKERS=1` and
+`2` at fixed depth, including backpressure and final close time.
+
+The single-layer gather checks conflicting destination rows before allowing the shared
 adapter to batch inherited and sealed reads across intervening private tails
 (`HISPARSE_SCOPED_READS=1`, `HISPARSE_MERGE_TAILS=1`). Set the latter to
 zero for comparison.

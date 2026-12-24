@@ -195,7 +195,7 @@ def publish(worker: PrefixWorker, plan: HandoffPlan):
     from vllm.v1.hisparse.external_prefix import PrefixBinding
     from vllm.v1.hisparse.external_source import _ExtentOwner
 
-    worker.guard.poll_seals(drain=True)
+    worker.guard.poll_seals()
     store, layout = worker.transfer.store, worker.layout
     entries = {}
     pending_index = {name: [] for name in layout.indexers}
@@ -217,6 +217,8 @@ def publish(worker: PrefixWorker, plan: HandoffPlan):
             if source:
                 layer = worker.sources[name]
                 page = layer.pages[block]
+                if isinstance(page.ref, PrivateTail) and page.ref.complete:
+                    layer.guard.poll_seals(store=page.transfer.store)
                 if page.valid != (1 << valid) - 1:
                     raise ValueError("HiSparse P/D page has missing or excess rows")
                 if page.owner is None and page.transfer is layer.public:
