@@ -31,6 +31,7 @@ from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.binding import get_kv_sharing_readers
 from vllm.v1.hisparse.external_prefix import PrefixWorker
 from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
+from vllm.v1.hisparse.pd import HandoffWorker
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
     HiSparseHostPool,
@@ -41,6 +42,7 @@ from vllm.v1.hisparse.runtime import (
     release_pinned_state,
     update_hisparse_residency,
 )
+from vllm.v1.hisparse.source_config import source_options
 from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseRowMirror
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -237,6 +239,7 @@ class HiSparseConnectorWorker:
     """Own HiSparse host/hot state and execute its worker-side transfers."""
 
     prefix: PrefixWorker | None = None
+    handoff: HandoffWorker | None = None
     external_sources: tuple[HiSparseSource, ...] = ()
     _in_step = False
     kv_sharing_handles: tuple[HiSparseCacheHandle, ...] = ()
@@ -308,6 +311,13 @@ class HiSparseConnectorWorker:
                     dict(zip(cache_layer_names, self.external_sources, strict=True)),
                     kv_caches,
                 )
+                options = source_options(self.vllm_config.kv_transfer_config)
+                if (
+                    self.prefix is not None
+                    and options
+                    and options.get("hisparse_pd_handoff")
+                ):
+                    self.handoff = HandoffWorker(self.prefix)
         except Exception:
             release_pinned_state(
                 pinned_host_pools,
@@ -496,6 +506,8 @@ class HiSparseConnectorWorker:
             self._source_pool.check()
         elif metadata.released_sources:
             raise RuntimeError("HiSparse worker has no external source to recycle")
+        if self.handoff is None and (metadata.pd_receives or metadata.pd_offers):
+            raise RuntimeError("HiSparse worker cannot execute a P/D handoff")
         mirrors = _flatten_row_mirrors(metadata.row_mirrors, request_ids)
         if mirrors:
             self._stage_row_mirror_mapping(num_tokens)
@@ -527,6 +539,10 @@ class HiSparseConnectorWorker:
                 self.prefix.verified_pages.pop(req_id, None)
             with self.prefix.guard:
                 self.prefix.load(metadata.prefix_loads or {})
+                if self.handoff is not None:
+                    for command in metadata.pd_receives:
+                        self.handoff.receive(command)
+                    self.handoff.pending = metadata.pd_offers
             self.prefix.pending = metadata.prefix_saves
         if num_tokens:
             for source in self.external_sources:
@@ -1102,6 +1118,10 @@ class HiSparseConnectorWorker:
         if self.prefix is not None:
             with self.prefix.guard:
                 self.prefix.flush()
+                if self.handoff is not None:
+                    for command in self.handoff.pending:
+                        self.handoff.publish(command)
+                    self.handoff.pending = ()
         self._in_step = False
         if self.is_host_writer:
             if self._dma_submitted:
@@ -1159,11 +1179,14 @@ class HiSparseConnectorWorker:
             self.shared_host_region,
         )
         with ExitStack() as cleanup:
+            if handoff := getattr(self, "handoff", None):
+                cleanup.callback(handoff.senders.close)
             for source in reversed(self.external_sources):
                 cleanup.callback(source.close)
         for cache in self.cache_handles:
             cache.unbind_cache()
         drop_hisparse_host_pool(self.vllm_config)
         self.prefix = None
+        self.handoff = None
         self.external_sources = ()
         self._initialized = False

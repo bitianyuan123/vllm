@@ -531,6 +531,177 @@ class TestExternalSource(unittest.TestCase):
         source.release(1)
         self.assertEqual(cache.stats()["resident_bytes"], 0)
 
+    def test_pd_full_history_private_pages_and_cow(self):
+        from hisparse_onload import PageTransfer
+
+        from vllm.sampling_params import SamplingParams
+        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+        from vllm.v1.core.kv_cache_utils import KVCacheBlock
+        from vllm.v1.hisparse.pd import HandoffScheduler, HandoffWorker
+        from vllm.v1.request import Request, RequestStatus
+
+        layout = PrefixLayout((0, 4, ("kv",)), (1, 8, ("i",)), "single-mla")
+        salt = uuid4().hex
+        history = list(range(14))
+        prompt = Request(
+            "p",
+            history,
+            SamplingParams(
+                max_tokens=1,
+                extra_args={"kv_transfer_params": {"hisparse_pd": {"role": "prefill"}}},
+            ),
+            None,
+            cache_salt=salt,
+        )
+        schedule = HandoffScheduler(layout)
+        self.assertIsNone(schedule.match(prompt, 0))
+        snapshot = schedule.requests["p"]
+        data = torch.arange(16 * 16, device=self.device).to(torch.uint8).view(4, 4, 16)
+        src = self.layer()
+        src.mirror(data, [(0, 4, 14)])
+        index = (
+            torch.arange(8 * 8 * 132, device=self.device)
+            .to(torch.uint8)
+            .view(8, 8, 132)
+        )
+        prefix = PrefixWorker(layout, self.transfer, {"kv": src}, {"i": index}, 8)
+        prefix.pending = (PrefixPage(snapshot.keys[0], (1, 2), (1,), "p", 0),)
+        prefix.flush()
+        controller = HandoffWorker(prefix)
+        self.addCleanup(controller.senders.close)
+        allocation = KVCacheBlocks(
+            (
+                [KVCacheBlock(i, 1) for i in range(1, 5)],
+                [KVCacheBlock(i, 1) for i in (1, 2)],
+            )
+        )
+        refs = [src.pages[b].ref for b in (3, 4)]
+        self.assertEqual(schedule.commands([("p", 0, 8)], None), ((), ()))
+        _, offers = schedule.commands([("p", 8, 6)], lambda _: allocation)
+        controller.publish(offers[0])
+        self.assertEqual(schedule.commands([("p", 8, 6)], None), ((), ()))
+        self.assertEqual(controller.copied_source_bytes, 0)
+        self.assertEqual(controller.moved_source_bytes, 128)
+        self.assertEqual(set(src.pages), {1, 2})
+        prompt.status = RequestStatus.FINISHED_LENGTH_CAPPED
+        response = schedule.finish(prompt, self.transfer.store)
+        self.assertEqual(response["hisparse_pd"]["length"], 14)
+        decode = Request(
+            "d",
+            history + [17],
+            SamplingParams(max_tokens=4, extra_args={"kv_transfer_params": response}),
+            None,
+            cache_salt=salt,
+        )
+        d_schedule = HandoffScheduler(layout)
+        self.assertEqual(d_schedule.match(decode, 0), (14, True))
+        incoming = KVCacheBlocks(
+            (
+                [KVCacheBlock(i, 1) for i in range(7, 11)],
+                [KVCacheBlock(i, 1) for i in (5, 6)],
+            )
+        )
+        self.assertEqual(d_schedule.allocate("d", incoming, 14), 1)
+        receives, sending = d_schedule.commands([], None)
+        self.assertEqual(sending, ())
+        tx = PageTransfer(self.connect())
+        dst = self.layer(tx)
+        other = torch.full_like(index, 42)
+        decoded = PrefixWorker(layout, tx, {"kv": dst}, {"i": other}, 8)
+        receiver = HandoffWorker(decoded)
+        receiver.receive(receives[0])
+        self.assertEqual(decoded.drain(), ({"d"}, set()))
+        controller.senders.close()
+        for b in (1, 2):
+            src.release(b)
+        self.assertTrue(torch.equal(other[5], index[1]))
+        tail = other[6].view(-1)
+        original = index[2].view(-1)
+        self.assertTrue(torch.equal(tail[:768], original[:768]))
+        self.assertTrue(torch.equal(tail[1024:1048], original[1024:1048]))
+        self.assertEqual(tail[768:1024].count_nonzero().item(), 0)
+        self.assertEqual(tail[1048:].count_nonzero().item(), 0)
+        self.assertEqual([dst.pages[b].ref for b in (9, 10)], refs)
+        self.assertEqual(dst.pages[10].valid, 3)
+        out = torch.zeros_like(data)
+        dst.gather(out, [(28 + i, i) for i in range(14)])
+        self.assertTrue(torch.equal(out.view(16, -1)[:14], data.view(16, -1)[:14]))
+        with self.assertRaisesRegex(ValueError, "unwritten"):
+            dst.gather(out, [(42, 0)])
+        dst.clone([(10, 11)])
+        dst.mirror(data, [(6, 46, 1)])
+        dst.gather(out, [(44, 0), (45, 1), (46, 2)])
+        self.assertTrue(torch.equal(out[0, :2], data[3, :2]))
+        self.assertTrue(torch.equal(out[0, 2], data[1, 2]))
+        self.assertEqual(dst.pages[10].valid, 3)
+        for b in (7, 8, 9, 10, 11):
+            dst.release(b)
+        self.assertEqual(tx.store.window_used, 0)
+
+    def test_pd_rejects_prompt_divergence_and_preserves_shared_source(self):
+        from hisparse_onload import PageTransfer
+
+        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+        from vllm.v1.core.kv_cache_utils import KVCacheBlock
+        from vllm.v1.hisparse.pd import Handoff, HandoffWorker, RequestSnapshot
+
+        layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("i",)), "mla")
+        src = self.layer()
+        src.mirror(
+            torch.ones((1, 4, 16), dtype=torch.uint8, device=self.device), [(0, 4, 4)]
+        )
+        src.clone([(1, 2)])
+        index = torch.ones((8, 4, 132), device=self.device, dtype=torch.uint8)
+        prefix = PrefixWorker(layout, self.transfer, {"kv": src}, {"i": index}, 8)
+        snap = RequestSnapshot(uuid4().hex, 4, "original", (), True)
+        blocks = KVCacheBlocks(([KVCacheBlock(1, 2)], [KVCacheBlock(3, 1)]))
+        controller = HandoffWorker(prefix)
+        self.addCleanup(controller.senders.close)
+        controller.publish(Handoff.bind(layout, "p", snap, blocks))
+        self.assertEqual(controller.copied_source_bytes, 64)
+        tx = PageTransfer(self.connect())
+        dst = self.layer(tx)
+        other = torch.zeros_like(index)
+        received = PrefixWorker(layout, tx, {"kv": dst}, {"i": other}, 8)
+        wrong = RequestSnapshot(snap.ticket, 4, "other", (), False)
+        HandoffWorker(received).receive(Handoff.bind(layout, "d", wrong, blocks))
+        self.assertEqual(received.drain(), ({"d"}, {"d"}))
+        self.assertFalse(dst.pages)
+        self.assertEqual(other.count_nonzero().item(), 0)
+        controller.senders.close()
+        src.release(1)
+        out = torch.zeros((1, 4, 16), dtype=torch.uint8, device=self.device)
+        src.gather(out, [(8, 0)])
+        self.assertEqual(out[0, 0].sum().item(), 16)
+
+    @patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="128")
+    def test_pd_cancel_unclaimed_offer_and_seal_local_tail(self):
+        from hisparse_onload import PageTransfer
+
+        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+        from vllm.v1.core.kv_cache_utils import KVCacheBlock
+        from vllm.v1.hisparse.pd import Handoff, HandoffWorker, RequestSnapshot
+
+        layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("i",)), "mla")
+        transfer = PageTransfer(self.connect())
+        source = self.layer(transfer)
+        source.mirror(
+            torch.ones((1, 4, 16), dtype=torch.uint8, device=self.device), [(0, 4, 2)]
+        )
+        index = torch.zeros((8, 4, 132), device=self.device, dtype=torch.uint8)
+        prefix = PrefixWorker(layout, transfer, {"kv": source}, {"i": index}, 8)
+        snap = RequestSnapshot(uuid4().hex, 2, "prompt", (), True)
+        blocks = KVCacheBlocks(([KVCacheBlock(1, 1)], [KVCacheBlock(3, 1)]))
+        pd = HandoffWorker(prefix)
+        self.addCleanup(pd.senders.close)
+        pd.publish(Handoff.bind(layout, "p", snap, blocks))
+        self.assertEqual(pd.sealed_tail_bytes, 64)
+        self.assertEqual(pd.copied_source_bytes, 0)
+        self.assertEqual(transfer.store.handoff_status(snap.ticket), "offered")
+        pd.senders.close()
+        self.assertEqual(transfer.store.handoff_status(snap.ticket), "cancelled")
+        self.assertEqual(source.pages[1].valid, 3)
+
     def test_cross_worker_prefix_indexer_and_sparse_decode(self):
         source = self.layer()
         # Device layers share backing. The 16 padding bytes per page must survive.

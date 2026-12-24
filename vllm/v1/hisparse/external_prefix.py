@@ -208,6 +208,8 @@ class PrefixScheduler:
                 continue
             keys = self._keys(request)
             if keys:
+                # A P/D receiver can include P's first sampled token in its input.
+                stop = min(stop, len(keys))
                 assert self.manager is not None
                 ids = self.manager.get_block_ids(req_id)
                 first = self.sent_pages.get(req_id, 0)

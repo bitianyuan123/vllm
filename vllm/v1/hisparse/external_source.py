@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
     from vllm.config import VllmConfig
     from vllm.v1.hisparse.external_prefix import PrefixBinding
+    from vllm.v1.hisparse.pd import PrivateBinding
 
 
 def source_store_config(vllm_config: VllmConfig) -> dict[str, Any] | None:
@@ -40,7 +41,7 @@ class TransferGuard:
     def __init__(self, exporter: HostPlanExporter | None = None):
         self.error = None
         self.undrained: dict | None = None
-        self.prefix_releases: list[PrefixBinding] = []
+        self.prefix_releases: list[PrefixBinding | PrivateBinding] = []
         self.exporter = exporter or HostPlanExporter()
         self.mapped_layers: WeakSet[SourceLayer] = WeakSet()
 
@@ -79,7 +80,7 @@ class Page:
     transfer: PageTransfer
     valid: int
     owner: PrivateRequest | None = None
-    binding: PrefixBinding | None = None
+    binding: PrefixBinding | PrivateBinding | None = None
     users: int = 0
 
 
@@ -317,7 +318,7 @@ class SourceLayer:
         page = self.pages[block]
         if page.valid != self.full_mask:
             raise ValueError("Cannot publish a partially written HiSparse source")
-        if page.owner is None:
+        if page.transfer is self.public and page.owner is None:
             return page.ref
         with page.transfer.store.acquire_read(page.ref) as lease:
             data = bytes(lease.view)

@@ -15,6 +15,7 @@ def _has_options(extra: dict[str, Any]) -> bool:
         extra.get("hisparse_source_store") is not None
         or "hisparse_indexer_mode" in extra
         or "hisparse_graph_mode" in extra
+        or "hisparse_pd_handoff" in extra
         or "hisparse_plan_export" in extra
         or "hisparse_device_fast_path" in extra
         or "mapped_history_bytes" in extra
@@ -83,6 +84,8 @@ def source_options(transfer: KVTransferConfig | None) -> dict[str, Any] | None:
         )
     if not isinstance(extra.get("hisparse_device_fast_path", True), bool):
         raise ValueError("HiSparse hisparse_device_fast_path must be a boolean.")
+    if type(extra.get("hisparse_pd_handoff", False)) is not bool:
+        raise ValueError("HiSparse P/D handoff flag must be boolean")
     budget = extra.get("mapped_history_bytes", 0)
     if type(budget) is not int or not 0 <= budget < 1 << 63:
         raise ValueError("mapped_history_bytes must be a nonnegative integer.")
@@ -115,6 +118,15 @@ def validate_source_topology(config: VllmConfig) -> None:
         raise ValueError(
             "External HiSparse requires explicit connector budgets. Remove "
             "auto_total_host_mem_gib and --kv-offloading-size."
+        )
+    if options.get("hisparse_pd_handoff") and (
+        transfer.kv_connector != "HiSparseConnector"
+        or not uses_external_prefix(config)
+        or options.get("mapped_history_bytes")
+        or options["hisparse_source_store"].get("backend", "datasystem") != "datasystem"
+    ):
+        raise ValueError(
+            "HiSparse P/D requires joint DataSystem prefixes without mapping"
         )
     if options.get("hisparse_indexer_mode") == "offloader" and (
         transfer.kv_connector != "MultiConnector"

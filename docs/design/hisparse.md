@@ -175,6 +175,69 @@ To reclaim a producer's partial uploads after a process crash, configure
 the writer and its outstanding requests have stopped, use the same DataSystem
 owner and namespace to reconcile its candidate records.
 
+### One-shot prefill to decode handoff
+
+For a compatible single-rank MLA producer and decoder, enable prefix caching,
+eager host mirrors and the standalone joint connector on both workers. Add
+`"hisparse_pd_handoff": true` next to `hisparse_source_store`. Use the same
+authenticated DataSystem owner, namespace and model identity on P and D.
+This experimental path excludes mapped history, speculative decoding,
+multimodal inputs, adapters and resumable requests. Partial indexer blocks
+require the DeepSeek V3.2 FP8 layout with 128 value bytes and 4 scale bytes
+per token. Tail export zeros unused rows in both planes.
+
+A trusted router can set the prefill request's `max_tokens` to 1 and pass
+the following request field.
+
+```json
+{"kv_transfer_params": {"hisparse_pd": {"role": "prefill"}}}
+```
+
+Use the returned `kv_transfer_params` unchanged on D. The response carries
+`hisparse_pd.role="decode"`, a one-time ticket and the KV length. Keep the
+ticket private. Send the exact same prompt token IDs and cache salt. If the
+router already emitted P's first generated token, append its ID to the D
+input and reduce the remaining generation budget accordingly. For an
+unchanged prompt vLLM recomputes its last token to produce logits. Do not
+emit the prefill token twice. A ticket carries KV history only. Sampling
+state and other request state remain the router's responsibility.
+
+P publishes after the final prompt mirror, outstanding seals and joint
+prefix publication. It reuses the verified public prefix and moves
+exclusively owned immutable private objects into the offer. For shared
+or cache-owned private blocks the producer creates a separate copy.
+Worker counters report moved, copied and locally sealed tail bytes
+separately. Existing initial public publication can also copy data.
+Indexer payloads are written separately for the private portion.
+
+D validates the prompt and layout against the immutable request root,
+checks the complete set of layer roles and any local joint-prefix hit,
+and binds the snapshot to its own host block IDs. D restores the indexer,
+adopts the private scopes, confirms the receipt, installs the main KV
+references and reports load completion. The normal coordinator can then
+restore the tail and promote earlier pages. No bulk main-KV copy is needed
+to populate the logical table. Subsequent misses use ordinary staged or
+GPU READ capabilities. A first tail update follows the existing copy-on-write
+path. Unconfirmed DMA quarantines the affected worker. Logical ownership
+survives P's exit after a confirmed receipt and follows the last local
+binding, including aliases.
+
+P checks outstanding offers in one background thread every 250 ms and
+attempts cancellation of unclaimed offers after 120 s. Worker shutdown
+also attempts cancellation. A claimed offer requires a terminal receipt.
+There is no timeout takeover or automatic recovery from decoder death.
+
+Run the connector regression in an environment with the matching
+`hisparse_onload` and DataSystem SDK. Set `HISPARSE_DS_CONFIG` only for an
+isolated authenticated test namespace. Leaving it unset uses the in-process
+KV fixture. The regression exercises the scheduler and worker adapters
+without starting a model server.
+
+```bash
+HISPARSE_TEST_DEVICE=cpu HISPARSE_PRIVATE_TAIL_BYTES=0 \
+  python -m pytest -q -rs tests/v1/kv_connector/unit/test_hisparse_external_source.py -k pd_
+```
+
 ### External source and indexer ownership
 
 The scheduler keeps its existing host blocks, device leases, residency
