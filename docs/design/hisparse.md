@@ -643,3 +643,102 @@ policy only allows the model and compilation combinations validated in
 `graph_policy.py`. Host-side I/O cannot run inside a captured graph. The
 graph and no-round-trip properties of the original pinned path do not extend
 to arbitrary providers or device misses.
+
+### DataSystem P/D request snapshots
+
+Set `hisparse_pd=true` next to `hisparse_source_store` in the standalone
+`HiSparseConnector` extra config. Use staged DataSystem, the pages provider, joint
+indexer, eager host mirroring and `kv_load_failure_policy="fail"`. P and D
+must use the same fixed DS writer, namespace, model, layout and prompt salt.
+Use single-rank text-only MLA, with no speculation, adapters or prompt scoring.
+The CUDA indexer exporter supports the DeepSeek layout with 128 value bytes
+and 4 scale bytes per position. The connector checks the source and indexer
+page dimensions before binding. Ordinary requests retain their existing path.
+The two supported cache settings exercise different ownership rules.
+
+| Setting | Behavior |
+| --- | --- |
+| Prefix caching enabled | Joint public units reuse their source and index references. Local D hits must end at a joint unit boundary and their digests must match P. Locally shareable private blocks require an isolated copy. |
+| Prefix caching disabled | Private full pages can transfer their references directly. P writes unsealed tails and the indexer before committing the request root. |
+
+#### Request protocol
+
+The router creates a fresh, unpredictable ticket per attempt. It sends P a
+single-output request with these sampling parameters.
+
+```python
+from uuid import uuid4
+from vllm import SamplingParams
+
+ticket = uuid4().hex
+params = {"hisparse_pd": {"mode": "publish", "ticket": ticket, "generation": 1}}
+prefill = SamplingParams(max_tokens=1, extra_args={"kv_transfer_params": params})
+```
+
+The last prefill step sends a `HandoffPlan` to the worker. After mirror and
+seal completion, the worker checks source coverage, writes private indexer
+pages in bounded batches, and calls `publish_request`. The router must wait
+for successful P completion and the returned `kv_transfer_params`. A scheduled
+plan alone provides no delivery guarantee. The response has this shape.
+
+```json
+{"hisparse_pd":{"mode":"claim","ticket":"<same ticket>","generation":1,"length":214}}
+```
+
+Pass this dictionary unchanged under D's `extra_args["kv_transfer_params"]`.
+D receives either the original prompt, with the last position recomputed by
+vLLM, or the prompt plus P's first sampled token. The latter has no KV entry
+in the snapshot. The router must ensure that it delivers that sampled token
+once and associates it with the correct ticket. Other suffixes are rejected.
+
+`PrefixScheduler.match` computes the external span after any joint local
+prefix. It defers the authoritative check until D's worker claims the
+ticket. The expected request metadata is checked before competing for
+the claim, so a wrong prompt or stale generation leaves the ticket offered.
+`update_state_after_alloc` records **D's own** source/indexer block
+IDs. `start_step` calls `PrefixWorker.load` before restore and attention.
+The worker checks the digest of model layout, salt and the first N token
+IDs, generation, all roles, dimensions, and local overlap. It acquires an
+independent read capability with `claim.adopt()`, gathers index pages and
+builds a temporary list of source page bindings. Only after `claim.ack()`
+succeeds does it expose them through `SourceLayer.pages`. A failed asynchronous
+import reports `failed_recving`. For an entirely local hit the synchronous
+validation fails closed. An ambiguous ACK is retried with the same identity.
+An unresolved ACK or undrained transfer quarantines the claim and stops the
+worker. Do not reassign the ticket on a timeout.
+
+For a source block of B rows the valid bit mask is
+`(1 << min(B, length - q*B)) - 1`. Unwritten indexer values and scales are
+cleared independently. A restore clears invalid GPU destinations. Subsequent
+decode uses the existing sparse gather and the snapshot's reader. No request
+manifest lookup is issued per token. New or expired physical grants still
+need binding. Worker proxy reads retain their local RPC. An append uses CoW
+on the adopted tail. The final alias of the last installed source releases
+local cache guards and the adoption, including private object cleanup.
+
+P can retire its metadata after ACK while D still reads. P checks up to two
+previous tickets on each new publication and checks pending tickets at worker
+shutdown. A cancelled prefill without a returned receipt queues cancellation
+on the producer worker. After a router failure, inspect `request_status` on
+the original namespace and writer. Cancel a known unused offered ticket with
+`cancel_request`. Call `finish_request` only for an acked, aborted or
+cancelled ticket. A claimed ticket with an unknown D outcome requires
+reconciliation. This one-winner protocol provides no automatic failover,
+periodic decode checkpoints or output/sampler recovery.
+
+#### Component tests
+
+```bash
+HISPARSE_PD_SDK_ROOT=/path/to/datasystem \
+  python -m pytest --noconftest -q tests/v1/kv_connector/unit/test_hisparse_pd.py
+HISPARSE_PD_CONFIG=/path/to/store.json HISPARSE_TEST_DEVICE=cuda \
+  python -m pytest --noconftest -q tests/v1/kv_connector/unit/test_hisparse_pd.py \
+  -k connector_request_handoff
+```
+
+The first command uses CPU tensors and a memory transport with the specified
+SDK source. The second needs the matching installed SDK and DS Workers. It
+uses two independent connections, real connector scheduling and page I/O in
+one process. Use a test namespace. Retained public prefixes follow the normal
+store policy. Neither command measures model TTFT or substitutes for a run
+with two engine processes.

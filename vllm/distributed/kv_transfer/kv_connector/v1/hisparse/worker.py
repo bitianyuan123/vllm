@@ -528,6 +528,8 @@ class HiSparseConnectorWorker:
             for req_id in metadata.finished_prefix_requests:
                 self.prefix.verified_pages.pop(req_id, None)
             with self.prefix.guard:
+                if metadata.cancelled_handoffs:
+                    self.prefix.cancel_handoffs(metadata.cancelled_handoffs)
                 self.prefix.load(metadata.prefix_loads or {})
             self.prefix.pending = metadata.prefix_saves
         transfers = (
@@ -1160,6 +1162,8 @@ class HiSparseConnectorWorker:
         with ExitStack() as cleanup:
             for source in reversed(self.external_sources):
                 cleanup.callback(source.close)
+        if self.prefix is not None:
+            self.prefix.clean_handoffs()
         for cache in self.cache_handles:
             cache.unbind_cache()
         drop_hisparse_host_pool(self.vllm_config)

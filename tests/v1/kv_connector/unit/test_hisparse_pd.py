@@ -1,0 +1,520 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Exercise the real scheduler, page source and SDK with a memory KV transport."""
+
+import importlib.util
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from vllm.sampling_params import SamplingParams
+from vllm.v1.hisparse.external_prefix import PrefixLayout, PrefixScheduler, PrefixWorker
+from vllm.v1.hisparse.external_source import SourceLayer
+from vllm.v1.hisparse.request_handoff import RequestSnapshot
+from vllm.v1.request import Request
+
+pytest.importorskip("hisparse_onload")
+from hisparse_onload import PageTransfer
+from hisparse_onload.testing import Buffer, NativeKVFixture, load_test_sdk
+
+
+@pytest.fixture(scope="module")
+def sdk():
+    if root := os.getenv("HISPARSE_PD_SDK_ROOT"):
+        path = Path(root) / "python/yr/datasystem/hisparse.py"
+        spec = importlib.util.spec_from_file_location("yr.datasystem.hisparse", path)
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {spec.name: module}):
+            spec.loader.exec_module(module)
+            yield module
+    else:
+        module = load_test_sdk()
+        if not hasattr(module.HiSparseStore, "publish_request"):
+            if os.environ.get("HISPARSE_PD_CONFIG"):
+                pytest.fail("Configured real DS without the P/D snapshot SDK")
+            pytest.skip("Requires the optional DataSystem request snapshot SDK")
+        yield module
+
+
+class Transport(NativeKVFixture):
+    def __init__(self):
+        super().__init__()
+        self.intervals = []
+
+    def supports_native_reads(self):
+        return True
+
+    def native_read_intervals(self, mode, intervals, *, trusted):
+        assert trusted == (mode == "client")
+        self.intervals.append((mode, tuple(intervals)))
+
+        class Batch(list):
+            native_calls = 1
+
+            def compact_view(self, start, count):
+                return b"".join(x.data for x in self[start : start + count])
+
+        return Batch(Buffer(self.objects[k][i : i + n]) for k, i, n in intervals)
+
+    def release_native_reads(self):
+        pass
+
+    def native_read_stats(self):
+        return {}
+
+
+def request(rid, length, params):
+    return Request(
+        rid,
+        list(range(length)),
+        SamplingParams(
+            max_tokens=1 if rid == "P" else 130,
+            extra_args={"kv_transfer_params": params},
+        ),
+        None,
+    )
+
+
+class Pair:
+    def __init__(self, sdk, *, mode="off", cache=False, length=14, index_rows=4):
+        self.length = length
+        self.ds = Transport()
+        self.layout = PrefixLayout(
+            (0, 4, ("kv",)),
+            (1, index_rows, ("idx",)),
+            "cpu",
+            pd=True,
+            cache_prefixes=cache,
+        )
+
+        def worker():
+            opts = {}
+            if mode != "off":
+                opts.update(
+                    native_read_mode=mode,
+                    native_read_trusted=mode == "client",
+                    owner_client=self.ds,
+                    integrity_mode="standard",
+                )
+            t = PageTransfer(sdk.HiSparseStore(self.ds, 1 << 20, **opts))
+            layer = SourceLayer(t, 4, 16, 64)
+            index = torch.zeros((64, index_rows, 132), dtype=torch.uint8)
+            return PrefixWorker(self.layout, t, {"kv": layer}, {"idx": index}, 64)
+
+        self.p, self.d = worker(), worker()
+        self.ps, self.dsched = (
+            PrefixScheduler(self.p.transfer.store, self.layout),
+            PrefixScheduler(self.d.transfer.store, self.layout),
+        )
+        self.ps.manager = SimpleNamespace(
+            get_block_ids=lambda req: ((1, 2, 3, 4), (5, 6, 7, 8))
+        )
+        self.dids = SimpleNamespace(
+            get_block_ids=lambda: ((11, 12, 13, 14), (15, 16, 17, 18))
+        )
+        self.kv = (
+            torch.arange(64 * 4 * 16, dtype=torch.int32)
+            .reshape(64, 4, 16)
+            .remainder(251)
+            .to(torch.uint8)
+        )
+        self.p.sources["kv"].mirror(self.kv, [(0, 4, length)])
+        self.p.indexers["idx"][5:9].fill_(19)
+        self.prod = request(
+            "P",
+            length,
+            {"hisparse_pd": {"mode": "publish", "ticket": "t", "generation": 4}},
+        )
+
+    def publish(self):
+        stage = self.length // 2
+        for start, n in ((0, stage), (stage, self.length - stage)):
+            _, self.p.pending = self.ps.commands({"P": self.prod}, [("P", start, n)])
+            self.p.flush()
+        receipt = self.ps.finish("P")
+        assert receipt["hisparse_pd"]["length"] == self.length
+        self.p.sources["kv"].close()
+        return receipt
+
+    def load(self, receipt, *, computed=0, extra=1):
+        consumer = request("D", self.length + extra, receipt)
+        expected = self.length - computed
+        assert self.dsched.match(consumer, computed) == (expected, bool(expected))
+        self.dsched.allocate(consumer, self.dids, expected)
+        loads, saves = self.dsched.commands({"D": consumer}, [])
+        assert not saves
+        self.d.load(loads)
+        return self.d.drain()
+
+
+@pytest.mark.parametrize("mode", ["off", "worker", "client"])
+@pytest.mark.parametrize("cache,tail", [(False, False), (True, True)])
+def test_snapshot_replay(sdk, mode, cache, tail, monkeypatch):
+    monkeypatch.setenv("HISPARSE_PRIVATE_TAIL_BYTES", "1048576" if tail else "0")
+    pair = Pair(sdk, mode=mode, cache=cache)
+    old = pair.p.sources["kv"].pages[1].ref
+    receipt = pair.publish()
+    assert pair.load(receipt) == ({"D"}, set())
+    pair.p.clean_handoffs()
+    assert not pair.p.pd_tickets
+    source = pair.d.sources["kv"]
+    assert source.pages[14].valid == 3
+    if not cache:
+        assert source.pages[11].ref == old
+    assert torch.all(pair.d.indexers["idx"][15:18] == 19)
+    last = pair.d.indexers["idx"][18].flatten()
+    assert torch.all(last[:256] == 19) and torch.all(last[256:512] == 0)
+    assert torch.all(last[512:520] == 19) and torch.all(last[520:] == 0)
+    gpu = torch.zeros_like(pair.kv)
+    with pytest.raises(ValueError, match="unwritten"):
+        source.gather(gpu, [(58, 0)])
+    pair.ds.intervals.clear()
+    with patch.object(pair.ds, "get", wraps=pair.ds.get) as get:
+        for _ in range(128):
+            source.gather(gpu, [(44, 1), (46, 2), (49, 3), (57, 4)])
+        if mode != "off":
+            get.assert_not_called()
+            assert len(pair.ds.intervals) == 128
+            assert all(
+                sum(n for _, _, n in spans) == 64 for _, spans in pair.ds.intervals
+            )
+    assert torch.equal(gpu.view(-1, 16)[1:5], pair.kv.view(-1, 16)[[0, 2, 5, 13]])
+    source.clone([(14, 21)])
+    source.mirror(pair.kv, [(14, 58, 1)])
+    assert source.pages[14].valid == 7 and source.pages[21].valid == 3
+    source.gather(gpu, [(56, 0), (57, 1), (58, 2)])
+    assert torch.equal(gpu.view(-1, 16)[:3], pair.kv.view(-1, 16)[12:15])
+    source.close()
+    assert not any(pair.ds.refcounts.values())
+
+
+@pytest.mark.parametrize("length", [1, 4, 8, 13, 16])
+def test_aligned_and_partial_import(sdk, length):
+    pair = Pair(sdk, length=length, index_rows=8)
+    assert pair.load(pair.publish(), extra=0) == ({"D"}, set())
+    pair.p.clean_handoffs()
+    source = pair.d.sources["kv"]
+    gpu = torch.zeros_like(pair.kv)
+    source.gather(gpu, [(44 + i, i) for i in range(length)])
+    assert torch.equal(gpu.view(-1, 16)[:length], pair.kv.view(-1, 16)[:length])
+    source.close()
+
+
+def test_stale_generation_does_not_publish(sdk):
+    pair = Pair(sdk)
+    receipt = pair.publish()
+    receipt["hisparse_pd"]["generation"] += 1
+    assert pair.load(receipt) == ({"D"}, {"D"})
+    assert not pair.d.sources["kv"].pages
+    assert pair.p.transfer.store.request_status("t") == "offered"
+    pair.dsched.finish("D")
+    receipt["hisparse_pd"]["generation"] -= 1
+    assert pair.load(receipt) == ({"D"}, set())
+    pair.p.clean_handoffs()
+    assert not pair.p.pd_tickets
+    pair.d.sources["kv"].close()
+
+
+def test_reject_failed_index_before_binding(sdk):
+    pair = Pair(sdk)
+    receipt = pair.publish()
+    with patch(
+        "hisparse_onload.batch_groups.gather_scoped", side_effect=ValueError("index")
+    ):
+        assert pair.load(receipt) == ({"D"}, {"D"})
+    assert not pair.d.sources["kv"].pages
+    pair.p.clean_handoffs()
+    assert not pair.p.pd_tickets
+
+
+def test_reject_replayed_claim(sdk):
+    pair = Pair(sdk)
+    receipt = pair.publish()
+    assert pair.load(receipt) == ({"D"}, set())
+    pair.dsched.finish("D")
+    assert pair.load(receipt) == ({"D"}, {"D"})
+    pair.d.sources["kv"].close()
+    pair.p.clean_handoffs()
+
+
+def test_validate_pd_opt_in():
+    layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("idx",)), "cpu")
+    req = request("D", 8, {"hisparse_pd": {"mode": "publish", "ticket": "t"}})
+    with pytest.raises(ValueError, match="Enable hisparse_pd"):
+        RequestSnapshot.parse(layout, req)
+    layout.pd = True
+    with pytest.raises(ValueError, match="must stop"):
+        RequestSnapshot.parse(layout, req)
+
+
+@pytest.mark.parametrize("with_prefix", [False, True])
+def test_connector_request_handoff(sdk, with_prefix):
+    """Set HISPARSE_PD_CONFIG to replace only the in-memory transport with DS."""
+    import json
+    from contextlib import ExitStack
+    from uuid import uuid4
+
+    from hisparse_onload import open_store
+
+    from tests.v1.core.test_prefix_caching import (
+        HISPARSE_BLOCK_SIZE,
+        make_hisparse_kv_cache_manager,
+        sha256,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
+        HiSparseConnector,
+        HiSparseConnectorScheduler,
+    )
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+    from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
+    from vllm.v1.outputs import KVConnectorOutput
+
+    init_none_hash(sha256)
+    rows, blocks = HISPARSE_BLOCK_SIZE, 32
+    length = rows * 3 + 5
+    ticket = uuid4().hex
+    layout = PrefixLayout(
+        (0, rows, ("kv",)),
+        (1, rows, ("idx",)),
+        ticket,
+        pd=True,
+        cache_prefixes=with_prefix,
+    )
+    config = os.getenv("HISPARSE_PD_CONFIG")
+    transport = Transport()
+    device = torch.device(os.getenv("HISPARSE_TEST_DEVICE", "cpu"))
+    with ExitStack() as stack:
+
+        def engine():
+            if config:
+                store = open_store(
+                    json.loads(Path(config).read_text()), require_prefix_candidate=True
+                )
+            else:
+                store = sdk.HiSparseStore(transport, 1 << 20)
+            manager = make_hisparse_kv_cache_manager(
+                blocks, blocks, enable_caching=with_prefix
+            )
+            c = object.__new__(HiSparseConnector)
+            c._vllm_config = SimpleNamespace(num_reprefillable_tokens=0)
+            c.connector_scheduler = HiSparseConnectorScheduler(async_speculative=False)
+            c.connector_scheduler.external = PrefixScheduler(store, layout)
+            c.bind_kv_cache_manager(manager)
+            tx = PageTransfer(store)
+            layer = SourceLayer(tx, rows, 584, blocks)
+            index = torch.zeros((blocks, rows, 132), dtype=torch.uint8, device=device)
+            prefix = PrefixWorker(layout, tx, {"kv": layer}, {"idx": index}, blocks)
+            c.connector_worker = SimpleNamespace(prefix=prefix)
+            stack.callback(store.release_native_reads)
+            stack.callback(layer.close)
+            return c, manager, prefix
+
+        p, pm, pw = engine()
+        d, dm, dw = engine()
+        producer = request(
+            "P", length, {"hisparse_pd": {"mode": "publish", "ticket": ticket}}
+        )
+        assert p.get_num_new_matched_tokens(producer, 0) == (0, False)
+        assert pm.allocate_slots(producer, num_new_tokens=length) is not None
+        alloc = pm.get_blocks("P")
+        p.update_state_after_alloc(producer, alloc, 0)
+        output = SchedulerOutput.make_empty()
+        output.scheduled_new_reqs = [
+            NewRequestData.from_request(
+                producer, alloc.get_block_ids(packed=True), producer.prefill_token_ids
+            )
+        ]
+        output.num_scheduled_tokens = {"P": length}
+        output.total_num_scheduled_tokens = length
+        pmeta = p.build_connector_meta(output)
+        data = (
+            torch.arange(4 * rows * 584, dtype=torch.int32, device=device)
+            .remainder(251)
+            .to(torch.uint8)
+            .reshape(4, rows, 584)
+        )
+        src, idx, *_ = alloc.get_block_ids()
+        pw.sources["kv"].mirror(
+            data,
+            [
+                (i * rows, b * rows, min(rows, length - i * rows))
+                for i, b in enumerate(src)
+            ],
+        )
+        pw.indexers["idx"][idx] = 41
+        pw.pending = pmeta.prefix_saves
+        pw.flush()
+        producer.append_output_token_ids(length)
+        delay, receipt = p.request_finished_all_groups(producer, alloc.get_block_ids())
+        assert not delay and receipt["hisparse_pd"]["ticket"] == ticket
+        pw.sources["kv"].close()
+
+        decoder = request("D", length + 1, receipt)
+        assert d.get_num_new_matched_tokens(decoder, 0) == (length, True)
+        assert (
+            dm.allocate_slots(
+                decoder,
+                num_new_tokens=0,
+                num_external_computed_tokens=length,
+                delay_cache_blocks=True,
+            )
+            is not None
+        )
+        d_alloc = dm.get_blocks("D")
+        d.update_state_after_alloc(decoder, d_alloc, length)
+        dmeta = d.build_connector_meta(SchedulerOutput.make_empty())
+        dw.load(dmeta.prefix_loads)
+        got = d.get_transfer_results(set())
+        assert got.finished_recving == {"D"} and not got.failed_recving
+        pw.clean_handoffs()
+        assert not pw.pd_tickets
+        d.update_connector_output(
+            KVConnectorOutput(finished_recving=got.finished_recving)
+        )
+        coordinator = d.connector_scheduler.coordinator
+        transfers = coordinator.build_transfer_command().page_transfers
+        dst, didx, *_ = d_alloc.get_block_ids()
+        assert any(t.host_block_id == dst[-1] and t.is_restore for t in transfers)
+        assert torch.all(dw.indexers["idx"][didx[:3]] == 41)
+        hot = torch.zeros_like(data)
+        source = dw.sources["kv"]
+        source.gather(
+            hot, [(dst[i // rows] * rows + i % rows, i) for i in range(length)]
+        )
+        assert torch.equal(hot.view(-1, 584)[:length], data.view(-1, 584)[:length])
+        source.mirror(data, [(length, dst[-1] * rows + 5, 1)])
+        assert source.pages[dst[-1]].valid == 63
+
+
+@pytest.mark.parametrize("bad", ["prompt", "index", "source"])
+def test_local_prefix_mismatch(sdk, bad):
+    pair = Pair(sdk)
+    receipt = pair.publish()
+    source = pair.d.sources["kv"]
+    source.mirror(pair.kv, [(int(bad == "source"), 44, 4)])
+    pair.d.indexers["idx"][15].fill_(40 if bad == "index" else 19)
+    local = source.pages[11]
+    if bad == "prompt":
+        pair.layout.identity = b"wrong model"
+    assert pair.load(receipt, computed=4) == ({"D"}, {"D"})
+    assert source.pages == {11: local}
+    if bad == "prompt":
+        assert pair.p.transfer.store.request_status("t") == "offered"
+        pair.p.cancel_handoffs(["t"])
+    pair.p.clean_handoffs()
+    source.close()
+
+
+def test_cancel_unclaimed_request(sdk):
+    pair = Pair(sdk)
+    pair.publish()
+    pair.p.cancel_handoffs(["t"])
+    assert not pair.p.pd_tickets
+    assert pair.p.transfer.store.request_status("t") == "cancelled"
+
+
+def test_local_prefix_reuse(sdk):
+    pair = Pair(sdk)
+    receipt = pair.publish()
+    source = pair.d.sources["kv"]
+    source.mirror(pair.kv, [(0, 44, 4)])
+    pair.d.indexers["idx"][15].fill_(19)
+    local = source.pages[11]
+    assert pair.load(receipt, computed=4) == ({"D"}, set())
+    assert source.pages[11] is local and source.pages[14].valid == 3
+    pair.p.clean_handoffs()
+    source.close()
+
+
+def test_cache_and_active_dma_must_drain_before_final_release(sdk):
+    pair = Pair(sdk)
+    assert pair.load(pair.publish()) == ({"D"}, set())
+    pair.p.clean_handoffs()
+    source = pair.d.sources["kv"]
+    page = source.pages[11]
+    lease = page.transfer.store.acquire_read(page.ref)
+    with (
+        patch.object(
+            page.transfer, "discard_host_cache", side_effect=BufferError("cache borrow")
+        ),
+        pytest.raises(BufferError, match="cache borrow"),
+    ):
+        source.close()
+    assert source.retired and page.ref.key in pair.ds.objects
+    with pytest.raises(BufferError):
+        source.retry_releases()
+    assert page.ref.key in pair.ds.objects
+    lease.release()
+    source.retry_releases()
+    assert not source.retired and page.ref.key not in pair.ds.objects
+
+
+def test_unknown_dma_keeps_claim_and_payloads(sdk):
+    from hisparse_onload import DrainError
+
+    pair = Pair(sdk)
+    receipt = pair.publish()
+    with (
+        patch(
+            "hisparse_onload.batch_groups.gather_scoped",
+            side_effect=sdk.HostCacheDrainError("unknown"),
+        ),
+        pytest.raises(DrainError),
+    ):
+        pair.load(receipt)
+    assert pair.p.transfer.store.request_status("t") == "claimed"
+    assert not pair.d.sources["kv"].pages
+    claim, binding = pair.d.pd_quarantine[0]
+    assert all(ref.key in pair.ds.objects for ref in claim.shards.values())
+    # The fixture injected the error before issuing a DMA.
+    binding.drain()
+    claim.abort()
+    pair.p.clean_handoffs()
+
+
+@pytest.mark.parametrize("mode", ["worker", "client"])
+def test_adopted_history_with_128_incremental_writes(sdk, mode, monkeypatch):
+    monkeypatch.setenv("HISPARSE_PRIVATE_TAIL_BYTES", "1048576")
+    pair = Pair(sdk, mode=mode)
+    assert pair.load(pair.publish()) == ({"D"}, set())
+    pair.p.clean_handoffs()
+    layer = pair.d.sources["kv"]
+    hot = torch.zeros_like(pair.kv)
+    expected = pair.kv.view(-1, 16)
+    with patch.object(pair.ds, "get", wraps=pair.ds.get) as fetch:
+        for p in range(pair.length, pair.length + 128):
+            selected = [0, 2, 7, p - 1]
+            fetch.reset_mock()
+            layer.gather(hot, [(44 + row, i) for i, row in enumerate(selected)])
+            fetch.assert_not_called()
+            torch.testing.assert_close(hot.view(-1, 16)[:4], expected[selected])
+            layer.mirror(pair.kv, [(p, 44 + p, 1)])
+            assert layer.pages[11 + p // 4].valid == (1 << (p % 4 + 1)) - 1
+        assert all(layer.pages[i].valid == 15 for i in range(11, 46))
+    layer.close()
+    assert not any(pair.ds.refcounts.values())
+
+
+def test_pd_requires_explicit_snapshot_capable_path():
+    from vllm.v1.hisparse.source_config import source_options
+
+    opts = {"hisparse_pd": True, "hisparse_source_store": {}}
+    transfer = SimpleNamespace(
+        kv_connector_extra_config=opts,
+        kv_connector="HiSparseConnector",
+        kv_connector_module_path=None,
+        kv_load_failure_policy="fail",
+    )
+    assert source_options(transfer) is opts
+    transfer.kv_load_failure_policy = "recompute"
+    with pytest.raises(ValueError, match="kv_load_failure_policy=fail"):
+        source_options(transfer)
+    transfer.kv_load_failure_policy = "fail"
+    opts["hisparse_source_store"]["backend"] = "mooncake"
+    with pytest.raises(ValueError, match="DataSystem"):
+        source_options(transfer)

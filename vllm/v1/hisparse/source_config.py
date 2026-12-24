@@ -14,6 +14,7 @@ def _has_options(extra: dict[str, Any]) -> bool:
     return (
         extra.get("hisparse_source_store") is not None
         or "hisparse_source_provider" in extra
+        or "hisparse_pd" in extra
         or "hisparse_indexer_mode" in extra
         or "hisparse_graph_mode" in extra
         or "hisparse_plan_export" in extra
@@ -80,6 +81,19 @@ def source_options(transfer: KVTransferConfig | None) -> dict[str, Any] | None:
         raise ValueError("HiSparse requires a hisparse_source_store configuration.")
     if extra.get("hisparse_indexer_mode", "joint") not in ("joint", "offloader"):
         raise ValueError("Unknown HiSparse hisparse_indexer_mode.")
+    if type(extra.get("hisparse_pd", False)) is not bool:
+        raise ValueError("hisparse_pd must be a boolean")
+    if extra.get("hisparse_pd") and (
+        extra.get("hisparse_indexer_mode", "joint") != "joint"
+        or provider != "pages"
+        or extra["hisparse_source_store"].get("backend", "datasystem") != "datasystem"
+        or extra["hisparse_source_store"].get("rh2d_mode", "staged") != "staged"
+        or transfer.kv_load_failure_policy != "fail"
+    ):
+        raise ValueError(
+            "HiSparse P/D requires joint staged DataSystem pages "
+            "and kv_load_failure_policy=fail"
+        )
     if extra.get("hisparse_plan_export", "auto") not in ("auto", "compact", "packed"):
         raise ValueError(
             "HiSparse hisparse_plan_export must be auto, compact or packed."
@@ -113,7 +127,9 @@ def validate_source_topology(config: VllmConfig) -> None:
         raise ValueError(
             "HiSparse offloader mode requires MultiConnector and prefix caching."
         )
-    if config.cache_config.enable_prefix_caching and not hisparse.eager_host_mirror:
+    if (
+        config.cache_config.enable_prefix_caching or options.get("hisparse_pd")
+    ) and not hisparse.eager_host_mirror:
         raise ValueError(
             "HiSparse external prefix caching requires eager_host_mirror=True "
             "so a one-token prefill chunk is mirrored before publication."
@@ -126,7 +142,10 @@ def uses_external_prefix(config: VllmConfig) -> bool:
     return (
         options is not None
         and options.get("hisparse_indexer_mode", "joint") == "joint"
-        and config.cache_config.enable_prefix_caching
+        and (
+            config.cache_config.enable_prefix_caching
+            or options.get("hisparse_pd", False)
+        )
     )
 
 

@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
+from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -15,7 +17,13 @@ import numpy as np
 import torch
 
 from vllm.v1.hisparse.external_source import SourceLayer
-from vllm.v1.hisparse.source_config import uses_external_prefix
+from vllm.v1.hisparse.request_handoff import (
+    HandoffPlan,
+    RequestSnapshot,
+    install,
+    publish,
+)
+from vllm.v1.hisparse.source_config import source_options, uses_external_prefix
 
 if TYPE_CHECKING:
     from hisparse_onload import PageTransfer
@@ -26,6 +34,9 @@ if TYPE_CHECKING:
     from vllm.v1.hisparse.source import HiSparseSource
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -39,7 +50,10 @@ class PrefixPage:
 
 
 class PrefixLayout:
-    def __init__(self, source_group, index_group, identity):
+    def __init__(
+        self, source_group, index_group, identity, *, pd=False, cache_prefixes=True
+    ):
+        self.pd, self.cache_prefixes = pd, cache_prefixes
         self.source_id, self.source_rows, self.sources = source_group
         self.index_id, self.index_rows, self.indexers = index_group
         self.rows = math.lcm(self.source_rows, self.index_rows)
@@ -95,6 +109,10 @@ class PrefixLayout:
             (source_id, source.block_size, tuple(sorted(source.layer_names))),
             (index_id, index.block_size, tuple(sorted(index.layer_names))),
             identity,
+            pd=(source_options(config.kv_transfer_config) or {}).get(
+                "hisparse_pd", False
+            ),
+            cache_prefixes=config.cache_config.enable_prefix_caching,
         )
 
     def keys(self, token_ids, cache_salt):
@@ -138,8 +156,25 @@ class PrefixScheduler:
         self.loads = {}
         self.sent_pages = {}
         self.manager = None
+        self.snapshots = {}
+        self.claims = {}
+        self.dispatched = set()
+        self.cancelled_tickets: list[str] = []
+
+    def take_cancelled(self):
+        tickets = tuple(self.cancelled_tickets)
+        self.cancelled_tickets.clear()
+        return tickets
+
+    def _snapshot(self, request):
+        rid = request.request_id
+        if rid not in self.snapshots:
+            self.snapshots[rid] = RequestSnapshot.parse(self.layout, request)
+        return self.snapshots[rid]
 
     def _keys(self, request):
+        if not self.layout.cache_prefixes:
+            return ()
         if request.request_id not in self.keys:
             tokens = request.prompt_token_ids
             self.keys[request.request_id] = (
@@ -155,6 +190,16 @@ class PrefixScheduler:
 
     def match(self, request: Request, computed: int) -> tuple[int, bool]:
         unit = self.layout.rows
+        snap = self._snapshot(request)
+        if snap and not snap.publish:
+            rid = request.request_id
+            if rid in self.dispatched:
+                return 0, False
+            if computed % unit or computed > snap.length:
+                raise ValueError("HiSparse D local prefix is not joint-block aligned")
+            self.claims[rid] = computed
+            count = snap.length - computed
+            return count, bool(count)
         if (
             request.skip_reading_external_kv
             or request.request_id in self.failed
@@ -184,6 +229,15 @@ class PrefixScheduler:
     def allocate(
         self, request: Request, blocks: KVCacheBlocks, num_external: int
     ) -> None:
+        rid = request.request_id
+        if rid in self.claims:
+            local = self.claims.pop(rid)
+            snap = self.snapshots[rid]
+            if local + num_external != snap.length:
+                raise ValueError("HiSparse request import length was truncated")
+            self.loads[rid] = snap.plan(self.layout, rid, blocks.get_block_ids(), local)
+            self.dispatched.add(rid)
+            return
         if num_external:
             start, stop = self.matches.pop(request.request_id)
             if (stop - start) * self.layout.rows != num_external:
@@ -200,9 +254,25 @@ class PrefixScheduler:
 
     def commands(self, requests, scheduled):
         saves = []
+        offers = []
         unit = self.layout.rows
         for req_id, start, count in scheduled:
             request = requests[req_id]
+            snap = self._snapshot(request)
+            if snap:
+                if not snap.publish:
+                    continue
+                if (
+                    req_id not in self.dispatched
+                    and start < snap.length <= start + count
+                ):
+                    assert self.manager is not None
+                    offers.append(
+                        snap.plan(
+                            self.layout, req_id, self.manager.get_block_ids(req_id)
+                        )
+                    )
+                    self.dispatched.add(req_id)
             stop = min(start + count, request.num_prompt_tokens) // unit
             if stop <= start // unit:
                 continue
@@ -221,14 +291,19 @@ class PrefixScheduler:
                 )
                 self.sent_pages[req_id] = stop
         loads, self.loads = self.loads, {}
-        return loads, tuple(saves)
+        return loads, tuple(saves + offers)
 
     def finish(self, req_id):
+        snap = self.snapshots.pop(req_id, None)
+        sent = req_id in self.dispatched
+        self.dispatched.discard(req_id)
+        self.claims.pop(req_id, None)
         self.sent_pages.pop(req_id, None)
         self.keys.pop(req_id, None)
         self.failed.discard(req_id)
         self.matches.pop(req_id, None)
         self.loads.pop(req_id, None)
+        return snap.receipt() if sent and snap and snap.publish else None
 
 
 class PrefixBinding:
@@ -258,6 +333,17 @@ class PrefixWorker:
         if not uses_external_prefix(config):
             return None
         layout = PrefixLayout.from_config(config, caches)
+        if layout.pd and not all(
+            callable(getattr(transfer.store, method, None))
+            for method in (
+                "publish_request",
+                "claim_request",
+                "cancel_request",
+                "request_status",
+                "finish_request",
+            )
+        ):
+            raise ValueError("HiSparse P/D requires a DataSystem request snapshot SDK")
         pages = {}
         for name, source in sources.items():
             if not isinstance(source, SourceLayer):
@@ -306,7 +392,9 @@ class PrefixWorker:
                 raise ValueError(
                     "DataSystem window_bytes must accommodate one indexer block"
                 )
-        self.pending: tuple[PrefixPage, ...] = ()
+        self.pending: tuple[PrefixPage | HandoffPlan, ...] = ()
+        self.pd_tickets = deque()
+        self.pd_quarantine = []
         self.verified_pages: dict[str, int | None] = {}
         self._undrained_holds: list[ExitStack] = []
         self.finished = set()
@@ -388,8 +476,37 @@ class PrefixWorker:
                     return False
         return True
 
+    def cancel_handoffs(self, tickets):
+        store = self.transfer.store
+        for ticket in tickets:
+            if ticket in self.pd_tickets and store.cancel_request(ticket):
+                store.finish_request(ticket)
+                self.pd_tickets.remove(ticket)
+
+    def clean_handoffs(self, limit=None):
+        store = self.transfer.store
+        count = len(self.pd_tickets)
+        for _ in range(min(limit, count) if limit is not None else count):
+            ticket = self.pd_tickets[0]
+            if store.request_status(ticket) in ("acked", "aborted", "cancelled"):
+                store.finish_request(ticket)
+                self.pd_tickets.popleft()
+            else:
+                self.pd_tickets.rotate(-1)
+
     def flush(self):
         pages, self.pending = self.pending, ()
+        if self.layout.pd and any(isinstance(p, HandoffPlan) for p in pages):
+            self.clean_handoffs(limit=2)
+            self._publish_prefix([p for p in pages if isinstance(p, PrefixPage)])
+            for offer in pages:
+                if isinstance(offer, HandoffPlan):
+                    publish(self, offer)
+                    self.pd_tickets.append(offer.snapshot.ticket)
+        elif pages:
+            self._publish_prefix(pages)
+
+    def _publish_prefix(self, pages):
         if not pages:
             return
         from hisparse_onload.prefix_snapshot import PrefixLookup
@@ -473,9 +590,30 @@ class PrefixWorker:
             self.verified_pages[req_id] = len(pages)
 
     def load(self, requests):
-        from hisparse_onload import DrainedWriteError
+        from hisparse_onload import DrainedWriteError, DrainError
 
         for req_id, pages in requests.items():
+            if isinstance(pages, HandoffPlan):
+                if pages.request_id != req_id or pages.snapshot.publish:
+                    raise ValueError("Invalid HiSparse P/D import command")
+                synchronous = pages.local_tokens == pages.snapshot.length
+                try:
+                    install(self, pages)
+                except DrainError:
+                    raise
+                except (KeyError, ValueError, BufferError, RuntimeError) as exc:
+                    if synchronous or self.pd_quarantine:
+                        raise
+                    self.failed.add(req_id)
+                    self.verified_pages[req_id] = None
+                    logger.warning(
+                        "HiSparse P/D import failed for %s: %s",
+                        req_id,
+                        type(exc).__name__,
+                    )
+                if not synchronous:
+                    self.finished.add(req_id)
+                continue
             try:
                 self._load_request(req_id, tuple(pages))
             except (BufferError, KeyError, ValueError, DrainedWriteError) as exc:

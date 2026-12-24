@@ -1,0 +1,372 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Single-rank handoff of immutable source pages and the indexer cache."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+import numpy as np
+
+if TYPE_CHECKING:
+    from vllm.v1.hisparse.external_prefix import PrefixLayout, PrefixWorker
+
+
+@dataclass(frozen=True)
+class RequestSnapshot:
+    ticket: str
+    generation: int
+    length: int
+    digest: str
+    publish: bool
+
+    @classmethod
+    def parse(cls, layout: PrefixLayout, request):
+        params = getattr(request, "kv_transfer_params", None)
+        if not params or "hisparse_pd" not in params:
+            return None
+        if not layout.pd:
+            raise ValueError("Enable hisparse_pd on the joint pages connector")
+        args = params["hisparse_pd"]
+        if not isinstance(args, dict) or args.get("mode") not in ("publish", "claim"):
+            raise ValueError("Invalid HiSparse P/D parameters")
+        fields = {"mode", "ticket", "generation"}
+        if args["mode"] == "claim":
+            fields.add("length")
+        if args.keys() - fields:
+            raise ValueError("Unknown HiSparse P/D request fields")
+        ticket, generation = args.get("ticket"), args.get("generation", 1)
+        if not isinstance(ticket, str) or not ticket or len(ticket) > 256:
+            raise ValueError("Expected a unique HiSparse P/D ticket")
+        if type(generation) is not int or generation <= 0:
+            raise ValueError("Expected a positive snapshot generation")
+        if (
+            request.resumable
+            or request.lora_request
+            or request.has_encoder_inputs
+            or request.prompt_token_ids is None
+            or request.prompt_embeds is not None
+            or request.skip_reading_external_kv
+        ):
+            raise ValueError("HiSparse P/D requires an unbounded text-only KV request")
+        publish = args["mode"] == "publish"
+        n = request.num_prompt_tokens
+        length = n if publish else args.get("length")
+        if publish and request.max_tokens != 1:
+            raise ValueError("HiSparse P must stop after the first token")
+        if type(length) is not int or length <= 0 or n - length not in (0, 1):
+            raise ValueError("D expects the P prompt, optionally with its first output")
+        digest = hashlib.sha256(layout.identity)
+        salt = json.dumps(request.cache_salt).encode()
+        digest.update(len(salt).to_bytes(8, "little"))
+        digest.update(salt)
+        digest.update(np.asarray(request.prompt_token_ids[:length], dtype="<u4"))
+        return cls(ticket, generation, length, digest.hexdigest(), publish)
+
+    def receipt(self):
+        return {
+            "hisparse_pd": dict(
+                mode="claim",
+                ticket=self.ticket,
+                generation=self.generation,
+                length=self.length,
+            )
+        }
+
+    def plan(self, layout, request_id, ids, local_tokens=0):
+        def blocks(group, rows):
+            count = (self.length + rows - 1) // rows
+            values = tuple(ids[group][:count])
+            if len(set(values)) != count or any(b <= 0 for b in values):
+                raise ValueError("Invalid HiSparse P/D block assignment")
+            return values
+
+        return HandoffPlan(
+            self,
+            request_id,
+            local_tokens,
+            blocks(layout.source_id, layout.source_rows),
+            blocks(layout.index_id, layout.index_rows),
+            uuid4().hex,
+        )
+
+
+@dataclass(frozen=True)
+class HandoffPlan:
+    snapshot: RequestSnapshot
+    request_id: str
+    local_tokens: int
+    sources: tuple[int, ...]
+    indexers: tuple[int, ...]
+    nonce: str
+
+    def roles(self, worker: PrefixWorker):
+        for name in worker.layout.sources:
+            for q, block in enumerate(self.sources):
+                yield f"source/{name}/{q}", name, q, block, True
+        for name in worker.layout.indexers:
+            for q, block in enumerate(self.indexers):
+                yield f"index/{name}/{q}", name, q, block, False
+
+    def metadata(self, worker: PrefixWorker):
+        return {
+            "schema": "vllm.hisparse.pd/1",
+            "generation": self.snapshot.generation,
+            "computed_tokens": self.snapshot.length,
+            "digest": self.snapshot.digest,
+            "source_rows": worker.layout.source_rows,
+            "index_rows": worker.layout.index_rows,
+            "source_bytes": {k: v.row_bytes for k, v in worker.sources.items()},
+            "index_shape": {
+                k: [v.shape[0] // worker.num_device_blocks, *v.shape[1:], str(v.dtype)]
+                for k, v in worker.indexers.items()
+            },
+        }
+
+
+def _index_batches(worker, name, tasks):
+    import torch
+    from hisparse_onload import write_blocks
+
+    if not tasks:
+        return
+    _, physical, packed, pairs, size = worker._index(name, tasks[0][1])
+    tensor = worker.indexers[name]
+    span = (tensor.shape[0] - 1) * tensor.stride(0) + tensor[0].numel()
+    raw = torch.as_strided(tensor, (span,), (1,)).view(torch.uint8)
+    rows = worker.layout.index_rows
+    ratio = len(pairs)
+    n, rem = divmod(rows, ratio)
+    width, extra = divmod(size, rows)
+    if rem or extra or not n or (tensor.is_cuda and width != 132):
+        raise ValueError("Unsupported HiSparse P/D indexer layout")
+    planes = (128, 4) if width == 132 else (width,)
+    limit = max(1, min(256, worker.transfer.store.window_bytes // size))
+    for start in range(0, len(tasks), limit):
+        batch = tasks[start : start + limit]
+        mapping = []
+        for t, (_, block, _) in enumerate(batch):
+            if not 0 < block < worker.num_device_blocks:
+                raise ValueError("Invalid P/D physical indexer block")
+            mapping.extend((block * ratio + i, t * ratio + i) for i in range(ratio))
+        payload = memoryview(bytearray(size * len(batch)))
+        write_blocks(
+            raw, payload, physical, packed, mapping, mapped=worker.transfer.mapped
+        ).wait()
+        items = []
+        for t, (role, _, valid) in enumerate(batch):
+            data = payload[t * size : (t + 1) * size]
+            # CUDA stores the 128-byte value plane before its 4-byte scales.
+            if valid < rows:
+                for chunk in range(ratio):
+                    offset = chunk * n * width
+                    keep = max(0, min(n, valid - chunk * n))
+                    for stride in planes:
+                        end = offset + n * stride
+                        data[offset + keep * stride : end] = bytes((n - keep) * stride)
+                        offset = end
+            items.append((role, data))
+        yield items
+
+
+def publish(worker: PrefixWorker, plan: HandoffPlan):
+    from hisparse_onload.private_tail import PrivateTail
+
+    from vllm.v1.hisparse.external_prefix import PrefixBinding
+
+    worker.guard.poll_seals(drain=True)
+    store, layout = worker.transfer.store, worker.layout
+    entries = {}
+    pending_index = {name: [] for name in layout.indexers}
+    scratch = None
+    try:
+        for role, name, q, block, source in plan.roles(worker):
+            rows = layout.source_rows if source else layout.index_rows
+            valid = min(rows, plan.snapshot.length - q * rows)
+            unit, part = divmod(q, layout.rows // rows)
+            if source:
+                layer = worker.sources[name]
+                page = layer.pages[block]
+                if page.valid != (1 << valid) - 1:
+                    raise ValueError("HiSparse P/D page has missing or excess rows")
+                if page.owner is None and page.transfer is layer.public:
+                    entries[role] = store, page.ref
+                    continue
+                exclusive = page.users == 1 and (
+                    not layout.cache_prefixes or valid < rows
+                )
+                if exclusive and page.owner and not isinstance(page.ref, PrivateTail):
+                    page.transfer.discard_host_cache()
+                    entries[role] = page.transfer.store, page.ref
+                    continue
+            elif unit < (worker.verified_pages.get(plan.request_id) or 0):
+                first = next(iter(worker.sources.values()))
+                p = first.pages[
+                    plan.sources[unit * (layout.rows // layout.source_rows)]
+                ]
+                if isinstance(p.binding, PrefixBinding) and p.transfer is first.public:
+                    entries[role] = store, p.binding.shards[f"index/{name}/{part}"]
+                    continue
+            if scratch is None:
+                scratch = store.private_request()
+            if not source:
+                pending_index[name].append((role, block, valid))
+                continue
+            if isinstance(page.ref, PrivateTail):
+                data = page.ref.data
+            else:
+                # A locally cacheable private block may outlive the transfer.
+                with page.transfer.store.acquire_read(page.ref) as lease:
+                    data = bytes(lease.view)
+            entries[role] = scratch.store, scratch.put(role, data)
+        for name, tasks in pending_index.items():
+            for batch in _index_batches(worker, name, tasks):
+                refs = scratch.put_batch(batch)
+                for (role, _), ref in zip(batch, refs, strict=True):
+                    entries[role] = scratch.store, ref
+        metadata = plan.metadata(worker)
+        try:
+            store.publish_request(plan.snapshot.ticket, entries, metadata)
+        except (TimeoutError, ConnectionError):
+            store.publish_request(plan.snapshot.ticket, entries, metadata)
+    finally:
+        if scratch is not None:
+            scratch.close()
+
+
+class _InstalledSnapshot:
+    def __init__(self, adoption, transfer):
+        self.adoption = adoption
+        self.transfer = transfer
+        self.readers = 1
+        self.transfers = {}
+
+    def for_role(self, role):
+        store = self.adoption.reader(role)
+        if store not in self.transfers:
+            self.transfers[store] = self.transfer.for_store(store)
+        return self.transfers[store]
+
+    def drain(self):
+        for transfer in self.transfers.values():
+            transfer.discard_host_cache()
+
+    def drop(self):
+        if self.readers == 1:
+            self.drain()
+            self.adoption.close()
+        self.readers -= 1
+
+
+def _prepare(worker, plan, claim, binding):
+    from hisparse_onload.batch_groups import gather_scoped
+
+    from vllm.v1.hisparse.external_source import Page
+
+    if set(claim.shards) != {r[0] for r in plan.roles(worker)}:
+        raise ValueError("Incomplete HiSparse P/D role table")
+    reads, installed = [], []
+    pending_index = {name: [] for name in worker.layout.indexers}
+    for role, name, q, block, source in plan.roles(worker):
+        ref = claim.shards[role]
+        rows = worker.layout.source_rows if source else worker.layout.index_rows
+        valid = min(rows, plan.snapshot.length - q * rows)
+        local = q * rows < plan.local_tokens
+        if source:
+            layer = worker.sources[name]
+            layer._check_page(block)
+            if ref.size != layer.page_bytes:
+                raise ValueError("HiSparse P/D source size mismatch")
+            mask = (1 << valid) - 1
+            if local:
+                page = layer.pages[block]
+                if (
+                    page.valid != mask
+                    or getattr(page.ref, "digest", None) != ref.digest
+                ):
+                    raise ValueError("D local source differs from P")
+            else:
+                if block in layer.pages:
+                    raise ValueError("HiSparse P/D target block still in use")
+                page = Page(ref, binding.for_role(role), mask, binding=binding)
+                installed.append((layer, block, page))
+        else:
+            raw, physical, packed, pairs, size = worker._index(name, block)
+            if size != ref.size:
+                raise ValueError("HiSparse P/D indexer size mismatch")
+            if local:
+                pending_index[name].append((role, block, valid))
+            else:
+                reads.append(
+                    (
+                        binding.for_role(role),
+                        plan.request_id,
+                        (ref, raw, packed, physical, pairs),
+                    )
+                )
+    for name, tasks in pending_index.items():
+        for batch in _index_batches(worker, name, tasks):
+            for role, data in batch:
+                if hashlib.sha256(data).hexdigest() != claim.shards[role].digest:
+                    raise ValueError("D local indexer differs from P")
+    gather_scoped(reads)
+    return installed
+
+
+def install(worker: PrefixWorker, plan: HandoffPlan):
+    from hisparse_onload import DrainError
+
+    store = worker.transfer.store
+    metadata = plan.metadata(worker)
+    try:
+        claim = store.claim_request(
+            plan.snapshot.ticket, plan.nonce, expected_metadata=metadata
+        )
+    except (TimeoutError, ConnectionError):
+        claim = store.claim_request(
+            plan.snapshot.ticket, plan.nonce, expected_metadata=metadata
+        )
+    binding = None
+    try:
+        if claim.metadata != metadata:
+            raise ValueError("HiSparse P/D prompt, generation or layout mismatch")
+        binding = _InstalledSnapshot(claim.adopt(), worker.transfer)
+        pages = _prepare(worker, plan, claim, binding)
+    except Exception as error:
+        if getattr(error, "host_cache_drain_unknown", False) or getattr(
+            error, "device_gather_drain_unknown", False
+        ):
+            worker.pd_quarantine.append((claim, binding))
+            raise DrainError("HiSparse P/D transfer failed to drain") from error
+        try:
+            if binding is not None:
+                binding.drain()
+            claim.abort()
+        except Exception:
+            worker.pd_quarantine.append((claim, binding))
+            raise
+        raise
+
+    try:
+        claim.ack()
+    except Exception:
+        # Retry the same decision. An ambiguous ACK must never turn into abort.
+        try:
+            claim.ack()
+        except Exception:
+            worker.pd_quarantine.append((claim, binding))
+            raise
+    for layer, block, page in pages:
+        page.users = 1
+        binding.readers += 1
+        layer.pages[block] = page
+    try:
+        binding.drop()
+    except Exception:
+        worker.pd_quarantine.append((claim, binding))
+        raise
+    worker.verified_pages[plan.request_id] = None

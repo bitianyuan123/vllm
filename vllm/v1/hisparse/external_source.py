@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
     from vllm.config import VllmConfig
     from vllm.v1.hisparse.external_prefix import PrefixBinding
+    from vllm.v1.hisparse.request_handoff import _InstalledSnapshot
 
 
 class TransferGuard:
@@ -66,7 +67,7 @@ class Page:
     transfer: PageTransfer
     valid: int
     owner: PrivateRequest | None = None
-    binding: PrefixBinding | None = None
+    binding: PrefixBinding | _InstalledSnapshot | None = None
     users: int = 0
 
 
@@ -282,6 +283,8 @@ class SourceLayer:
         if page.valid != self.full_mask:
             raise ValueError("Cannot publish a partially written HiSparse source")
         if page.owner is None:
+            if page.transfer is not self.public:
+                raise ValueError("Cannot publish an adopted private reference")
             return page.ref
         with page.transfer.store.acquire_read(page.ref) as lease:
             data = bytes(lease.view)
@@ -357,9 +360,8 @@ class SourceLayer:
             if not page.valid & (1 << row):
                 if require_valid:
                     raise ValueError("Decode requested an unwritten HiSparse row")
-                if isinstance(page.ref, PrivateTail):
-                    padding.append((0, dst))
-                    continue
+                padding.append((0, dst))
+                continue
             by_page[block, request_slot].append((row, dst))
         if not by_page and not padding:
             return

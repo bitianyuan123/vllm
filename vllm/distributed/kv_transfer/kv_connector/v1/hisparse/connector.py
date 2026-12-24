@@ -40,6 +40,7 @@ from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.external_prefix import PrefixLayout, PrefixPage, PrefixScheduler
 from vllm.v1.hisparse.graph_policy import requires_piecewise
 from vllm.v1.hisparse.layout import get_hisparse_steady_state_concurrency
+from vllm.v1.hisparse.request_handoff import HandoffPlan
 from vllm.v1.hisparse.source_config import source_store_config, uses_external_prefix
 from vllm.v1.hisparse.types import (
     HiSparseResidencyUpdate,
@@ -66,10 +67,11 @@ class HiSparseConnectorMetadata(KVConnectorMetadata):
     row_mirrors: dict[str, tuple[HiSparseRowMirror, ...]]
     all_context_pages_on_device: bool
     residency_updates: dict[str, HiSparseResidencyUpdate]
-    prefix_loads: dict[str, tuple[PrefixPage, ...]] | None = None
-    prefix_saves: tuple[PrefixPage, ...] = ()
+    prefix_loads: dict[str, tuple[PrefixPage, ...] | HandoffPlan] | None = None
+    prefix_saves: tuple[PrefixPage | HandoffPlan, ...] = ()
     released_sources: tuple[int, ...] = ()
     finished_prefix_requests: tuple[str, ...] = ()
+    cancelled_handoffs: tuple[str, ...] = ()
 
 
 @dataclass
@@ -222,6 +224,7 @@ class HiSparseConnectorScheduler:
             tuple(scheduler_output.finished_req_ids)
             if self.external is not None
             else (),
+            self.external.take_cancelled() if self.external is not None else (),
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
@@ -371,7 +374,7 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         external = self.connector_scheduler.external
         return (
             bool(self.connector_scheduler.released_sources)
-            or bool(external and external.loads)
+            or bool(external and (external.loads or external.cancelled_tickets))
             or self.connector_scheduler.coordinator.has_pending_work()
         )
 
@@ -477,6 +480,10 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
         external = self.connector_scheduler.external
+        if external is None and "hisparse_pd" in (
+            getattr(request, "kv_transfer_params", None) or {}
+        ):
+            raise ValueError("HiSparse P/D requires the joint pages connector")
         return external.match(request, num_computed_tokens) if external else (0, False)
 
     def get_loaded_kv_cache_group_ids(self, request: Request) -> tuple[int, ...]:
@@ -527,7 +534,18 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
+        receipt = None
         if self.connector_scheduler.external is not None:
-            self.connector_scheduler.external.finish(request.request_id)
+            external = self.connector_scheduler.external
+            receipt = external.finish(request.request_id)
+            if receipt:
+                from vllm.v1.request import RequestStatus
+
+                if not request.num_output_tokens or request.status in (
+                    RequestStatus.FINISHED_ABORTED,
+                    RequestStatus.FINISHED_ERROR,
+                ):
+                    external.cancelled_tickets.append(receipt["hisparse_pd"]["ticket"])
+                    receipt = None
         self.connector_scheduler.requests.pop(request.request_id, None)
-        return False, None
+        return False, receipt
