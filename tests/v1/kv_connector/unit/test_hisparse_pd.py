@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
+import numpy as np
 import pytest
 import torch
 
@@ -155,6 +156,39 @@ def test_shared_layer_batch_preserves_per_request_rows(sdk, monkeypatch, mode):
         assert torch.all(hot == 255)
 
 
+@pytest.mark.parametrize("page_rows", [64, 128])
+def test_native_page_lookup_preserves_partial_validity(sdk, page_rows):
+    transfer = PageTransfer(sdk.HiSparseStore(Transport(), 4096))
+    transfer.native_rows = True
+    transfer.native_rows_min = 1
+    checked = []
+
+    def submit(rows, targets, lookup, stream, *, layout):
+        block, off = divmod(int(rows[0, 0]), layout.page_rows)
+        checked.append((block, off))
+        ref = lookup(0, 0, block, 1 << off if page_rows <= 64 else 0, off)
+        if ref is None:
+            return False
+        assert ref == (source.pages[block].transfer, source.pages[block].ref)
+        targets[0][0][:16].copy_(data[0, off])
+        return True
+
+    transfer.try_native_rows = submit
+    source = SourceLayer(transfer, page_rows, 16, 3)
+    data = torch.arange(page_rows * 16, dtype=torch.uint8).view(1, page_rows, 16)
+    hot = torch.full_like(data, 255)
+    try:
+        source.mirror(data, [(63, page_rows + 63, 1)])
+        source.gather(hot, np.array([[page_rows + 63, 0]], dtype=np.int64))
+        assert torch.equal(hot[0, 0], data[0, 63])
+        with pytest.raises(ValueError, match="unwritten"):
+            source.gather(hot, np.array([[page_rows + 62, 1]], dtype=np.int64))
+        assert torch.all(hot[0, 1] == 255)
+        assert checked == [(1, 63), (1, 62)]
+    finally:
+        source.close()
+
+
 class CPUResidencyDevice:
     """Single hot slot per request, using the device plugin's resolver ABI."""
 
@@ -203,8 +237,9 @@ class CPUResidencyDevice:
 
 @pytest.mark.parametrize("mode", ["worker", "client"])
 @pytest.mark.parametrize("batch_layers", ["0", "1", "auto"])
+@pytest.mark.parametrize("native_probe", [False, True])
 def test_decode_group_submits_only_misses_on_forward_thread(
-    sdk, monkeypatch, mode, batch_layers
+    sdk, monkeypatch, mode, batch_layers, native_probe
 ):
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
         SparseMLACommonMetadata,
@@ -234,6 +269,23 @@ def test_decode_group_submits_only_misses_on_forward_thread(
         integrity_mode="standard",
     )
     pool = PageSourcePool(PageTransfer(store, profile=True), HostPlanExporter())
+    probes = []
+
+    def probe(rows, targets, lookup, stream, *, layout):
+        assert rows.dtype == np.int64 and rows.flags.c_contiguous
+        probes.append((rows.tolist(), len(targets)))
+        for layer, (raw, dst_layout) in enumerate(targets):
+            assert dst_layout == layout and raw.shape == (192,)
+            for src, _ in rows.tolist():
+                block, off = divmod(src, layout.page_rows)
+                transfer, ref = lookup(layer, 0, block, 1 << off, off)
+                assert ref.key in endpoint.objects and transfer.store is not store
+        return False  # A pre-submit decline must preserve the ordinary scoped READ.
+
+    if native_probe:
+        pool.transfer.native_rows = True
+        pool.transfer.native_rows_min = 1
+        pool.transfer.try_native_rows = probe
     data = torch.arange(256, dtype=torch.uint8).reshape(2, 2, 4, 16)
     blocks = ids([[1], [2]])
     metadata = SparseMLACommonMetadata(
@@ -320,6 +372,11 @@ def test_decode_group_submits_only_misses_on_forward_thread(
             assert endpoint.read_threads == [get_ident()] * expected
             assert store.window_used == 0
         assert sum(n for _, batch in endpoint.intervals for _, _, n in batch) == 96
+        if native_probe:
+            assert probes == (
+                [([[4, 4], [9, 8]], 2 // cold)] * cold
+                + [([[10, 8]], 2 // partial)] * partial
+            )
         assert pool.stats()["resolver"]["packed_plans"] == 3
         if batch_layers == "auto":
             assert pool.stats()["read_layer_auto_join"] == 1

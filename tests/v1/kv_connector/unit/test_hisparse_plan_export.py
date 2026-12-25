@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import numpy as np
 import pytest
 import torch
 
@@ -31,6 +32,12 @@ def test_export_matches_native_compaction(dtype, affinity):
             HostPlanExporter(max_bytes=32),
         ):
             assert plan.decode(MissRows(src, dst, counts), **opts) == expected
+            native = plan.decode(MissRows(src, dst, counts), array_min=2, **opts)
+            if affinity or len(expected) < 2:
+                assert native == expected
+            else:
+                assert native.dtype == np.int64 and native.flags.c_contiguous
+                assert native.tolist() == expected
             assert plan.prefill(src, dst, mask, page_rows=16) == prefill
 
 

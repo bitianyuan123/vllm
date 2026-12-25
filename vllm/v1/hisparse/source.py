@@ -12,6 +12,8 @@ import torch
 from vllm.v1.hisparse.plan_export import MissRows
 
 if TYPE_CHECKING:
+    import numpy as np
+
     from vllm.config import VllmConfig
 
 
@@ -29,12 +31,12 @@ class HiSparseSource(Protocol):
         *,
         req_id_per_token: torch.Tensor,
         state_indices: torch.Tensor | None,
-    ) -> list[list[int]]: ...
+    ) -> list[list[int]] | np.ndarray: ...
 
     def gather(
         self,
         destination: torch.Tensor,
-        pairs: Iterable[Sequence[int]],
+        pairs: Iterable[Sequence[int]] | np.ndarray,
         stream=None,
         *,
         require_valid: bool = True,

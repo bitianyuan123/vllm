@@ -107,7 +107,7 @@ class HostPlanExporter:
             offset += t.numel()
         return arrays
 
-    def decode(self, rows: MissRows, *, requests=None, states=None):
+    def decode(self, rows: MissRows, *, requests=None, states=None, array_min=0):
         source, destination, counts = rows.source, rows.destination, rows.counts
         check_host_io(source)
         batch, capacity = source.shape
@@ -128,7 +128,10 @@ class HostPlanExporter:
             columns = torch.arange(capacity, device=counts.device)
             selected = (columns < counts[:, None]) & (source >= 0) & (destination >= 0)
             if requests is None:
-                return torch.stack((source, destination), dim=-1)[selected].tolist()
+                pairs = torch.stack((source, destination), dim=-1)[selected]
+                if array_min and len(pairs) >= array_min:
+                    return np.ascontiguousarray(pairs.cpu().numpy(), dtype=np.int64)
+                return pairs.tolist()
             row, col = selected.nonzero(as_tuple=True)
             active = requests.index_select(0, row).long()
             assert states is not None
@@ -150,6 +153,8 @@ class HostPlanExporter:
         )
         row, col = np.nonzero(selected)
         output = [src[row, col], dst[row, col]]
+        if requests is None and array_min and len(row) >= array_min:
+            return np.stack(output, axis=1, dtype=np.int64)
         if requests is not None:
             req, slots = snapshot[3:]
             ids = req[row]

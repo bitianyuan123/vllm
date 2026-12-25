@@ -11,6 +11,7 @@ from itertools import count, groupby
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+import numpy as np
 import torch
 
 from vllm.v1.hisparse.plan_export import HostPlanExporter, MissRows, check_host_io
@@ -121,6 +122,13 @@ class SourceLayer:
         self.guard = guard if guard is not None else TransferGuard()
         self.layout = RowLayout.linear(page_rows, row_bytes)
         self.layer_batch = SharedLayerBatch(transfer, self.layout)
+        self.native_rows_min = (
+            getattr(transfer, "native_rows_min", 0)
+            if getattr(transfer, "native_rows", False) is True
+            and not getattr(transfer, "request_affinity", False)
+            and callable(getattr(transfer, "try_native_rows", None))
+            else 0
+        )
         self.row_bytes = row_bytes
         self.page_rows = page_rows
         self.full_mask = (1 << page_rows) - 1
@@ -455,12 +463,45 @@ class SourceLayer:
     def gather(self, destination, pairs, stream=None, *, require_valid=True):
         self._gather(destination, pairs, stream, require_valid, ())
 
+    def _try_native_rows(self, destination, pairs, stream, followers):
+        layers = ((self, destination), *followers)
+
+        def lookup(index, slot, block, mask, highest):
+            source = layers[index][0]
+            source._check_page(block)
+            page = source.pages[block]
+            if page.valid != source.full_mask:
+                if not mask:
+                    return None
+                if page.valid & mask != mask:
+                    raise ValueError("Decode requested an unwritten HiSparse row")
+            return page.transfer, page.ref
+
+        targets = [
+            (source._raw(tensor), source._tensor_layout(tensor))
+            for source, tensor in layers
+        ]
+        with self.guard:
+            return self.public.try_native_rows(
+                pairs, targets, lookup, stream, layout=self.layout
+            )
+
     def _gather(self, destination, pairs, stream, require_valid, followers):
         from hisparse_onload.private_tail import PrivateTail
 
         check_host_io(destination)
         self.guard.check()
         self.guard.poll_seals()
+        if isinstance(pairs, np.ndarray):
+            if (
+                self.native_rows_min
+                and require_valid
+                and pairs.shape[1:] == (2,)
+                and len(pairs) >= self.native_rows_min
+                and self._try_native_rows(destination, pairs, stream, followers)
+            ):
+                return
+            pairs = pairs.tolist()
         if not pairs:
             return
         by_page = defaultdict(list)
@@ -562,11 +603,15 @@ class SourceLayer:
             if getattr(self.public, "request_affinity", False)
             else None,
             states=state_indices,
+            array_min=self.native_rows_min,
         )
 
     def gather_compact(self, destination, source_rows, destination_rows, counts):
         rows = MissRows(source_rows, destination_rows, counts)
-        self.gather(destination, self.guard.exporter.decode(rows))
+        self.gather(
+            destination,
+            self.guard.exporter.decode(rows, array_min=self.native_rows_min),
+        )
 
 
 class PageSourcePool:
