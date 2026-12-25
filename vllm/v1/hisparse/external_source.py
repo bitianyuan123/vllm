@@ -14,6 +14,7 @@ from uuid import uuid4
 import numpy as np
 import torch
 
+from vllm.logger import init_logger
 from vllm.v1.hisparse.plan_export import HostPlanExporter, MissRows, check_host_io
 from vllm.v1.hisparse.source_config import source_store_config as source_store_config
 
@@ -25,6 +26,9 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.hisparse.external_prefix import PrefixBinding
     from vllm.v1.hisparse.request_handoff import _InstalledSnapshot
+
+
+logger = init_logger(__name__)
 
 
 class TransferGuard:
@@ -143,6 +147,15 @@ class SourceLayer:
         )
         self.num_pages = num_pages
         self.pages: dict[int, Page] = {}
+        self._row_index = None
+        self._sealing_slots: dict[int, set[int]] = {}
+        if self.native_rows_min and getattr(transfer, "native_index", False) is True:
+            try:
+                self._row_index = transfer.new_row_index(self.layout)
+            except Exception as exc:
+                logger.warning_once(
+                    "HiSparse row index unavailable: %s", type(exc).__name__
+                )
         self.retired = []
         self.writer_id = uuid4().hex
         self.sequence = count()
@@ -150,6 +163,44 @@ class SourceLayer:
     def _check_page(self, block):
         if not 0 < block < self.num_pages:
             raise IndexError(f"HiSparse source block {block} is out of range")
+
+    def _clear_index(self):
+        index, self._row_index = self._row_index, None
+        self._sealing_slots.clear()
+        if index is not None:
+            try:
+                index.clear()
+            except Exception as exc:
+                logger.warning_once(
+                    "HiSparse row index cleanup failed: %s", type(exc).__name__
+                )
+
+    def install_page(self, block: int, page: Page | None):
+        """Publish the owning table before updating its optional read index."""
+        if page is None:
+            self.pages.pop(block, None)
+        else:
+            self.pages[block] = page
+        if self._row_index is None:
+            return
+        try:
+            if page is None:
+                self._row_index.erase(block)
+            else:
+                self._row_index.set(block, page.transfer, page.ref, page.valid)
+                if getattr(page.ref, "complete", False):
+                    self._sealing_slots.setdefault(id(page), set()).add(block)
+        except Exception as exc:
+            self._clear_index()
+            logger.warning_once(
+                "HiSparse row index update failed: %s", type(exc).__name__
+            )
+
+    def _finish_seal(self, page, ref):
+        page.ref = ref
+        for block in self._sealing_slots.pop(id(page), ()):
+            if self.pages.get(block) is page:
+                self.install_page(block, page)
 
     def mirror(self, source, runs, stream=None):
         check_host_io(source)
@@ -317,18 +368,19 @@ class SourceLayer:
             if owner is None:
                 page = self.pages[block]
                 page.ref, page.valid = refs[block], valid
+                self.install_page(block, page)
                 continue
             if block in self.pages:
                 previous.append(self.pages[block])
             page = Page(refs[block], writer, valid, owner=owner, users=1)
-            self.pages[block] = page
+            self.install_page(block, page)
             if seal_id is not None:
                 completed.append((page, seal_id))
         for page in previous:
             self._retire(page)
         for page, op_id in completed:
             self.guard.writes.seals.submit(
-                page.ref, op_id, lambda ref, page=page: setattr(page, "ref", ref)
+                page.ref, op_id, lambda ref, page=page: self._finish_seal(page, ref)
             )
         if previous:
             self.retry_releases()
@@ -362,9 +414,7 @@ class SourceLayer:
         previous = self.pages.get(block)
         if page is not None:
             page.users += 1
-            self.pages[block] = page
-        else:
-            self.pages.pop(block, None)
+        self.install_page(block, page)
         if previous is not None:
             self._drop(previous)
 
@@ -378,6 +428,7 @@ class SourceLayer:
             if pipeline is not None:
                 pipeline.close()
         finally:
+            self._clear_index()
             for page in self.pages.values():
                 self._retire(page)
             self.pages.clear()
@@ -481,9 +532,14 @@ class SourceLayer:
             (source._raw(tensor), source._tensor_layout(tensor))
             for source, tensor in layers
         ]
+        options = {}
+        if self._row_index is not None and all(
+            source._row_index is not None for source, _ in followers
+        ):
+            options["indexes"] = [{0: source._row_index} for source, _ in layers]
         with self.guard:
             return self.public.try_native_rows(
-                pairs, targets, lookup, stream, layout=self.layout
+                pairs, targets, lookup, stream, layout=self.layout, **options
             )
 
     def _gather(self, destination, pairs, stream, require_valid, followers):

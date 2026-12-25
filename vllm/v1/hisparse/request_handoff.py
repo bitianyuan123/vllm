@@ -486,7 +486,7 @@ def install(worker: PrefixWorker, plan: HandoffPlan):
     for layer, block, page in pages:
         page.users = 1
         binding.readers += 1
-        layer.pages[block] = page
+        layer.install_page(block, page)
     try:
         binding.drop()
     except Exception:

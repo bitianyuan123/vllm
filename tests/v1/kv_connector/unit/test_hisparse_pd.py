@@ -387,6 +387,43 @@ class ConfirmedTransport(Transport, ConfirmedKVFixture):
     pass
 
 
+class RowTableFixture(dict):
+    updates = 0
+    reject = False
+
+    def set(self, page, transfer, ref, valid):
+        if self.reject:
+            raise RuntimeError("local index unavailable")
+        self[page] = transfer, ref, valid
+        self.updates += 1
+
+    def erase(self, page):
+        self.pop(page, None)
+
+
+class IndexedTransfer(PageTransfer):
+    def __init__(self, store):
+        super().__init__(store)
+        self.native_rows = self.native_index = True
+        self.native_rows_min = 1
+        self.indexed = []
+
+    def new_row_index(self, layout):
+        self.table = RowTableFixture()
+        return self.table
+
+    def try_native_rows(self, rows, targets, lookup, stream, *, layout, indexes=None):
+        self.indexed.append(indexes is not None)
+        if indexes is not None:
+            assert indexes[0][0] is self.table
+            for src, _ in rows.tolist():
+                block, row = divmod(src, layout.page_rows)
+                owner, ref, valid = self.table[block]
+                assert valid & (1 << row)
+                assert lookup(0, 0, block, 1 << row, row) == (owner, ref)
+        return False
+
+
 def request(rid, length, params):
     return Request(
         rid,
@@ -412,6 +449,7 @@ class Pair:
         extent_pages=1,
         producer_format="compact",
         transport=None,
+        transfer_cls=PageTransfer,
         **decode_options,
     ):
         self.length = length
@@ -434,7 +472,7 @@ class Pair:
                     owner_client=self.ds,
                     integrity_mode="standard",
                 )
-            t = PageTransfer(sdk.HiSparseStore(self.ds, window_bytes, **opts))
+            t = transfer_cls(sdk.HiSparseStore(self.ds, window_bytes, **opts))
             layer = SourceLayer(t, 4, 16, 64)
             index = torch.zeros((64, index_rows, index_bytes), dtype=torch.uint8)
             return PrefixWorker(self.layout, t, {"kv": layer}, {"idx": index}, 64)
@@ -525,6 +563,58 @@ def test_snapshot_replay(sdk, mode, cache, tail, monkeypatch):
     assert torch.equal(gpu.view(-1, 16)[:3], pair.kv.view(-1, 16)[12:15])
     source.close()
     assert not any(pair.ds.refcounts.values())
+
+
+def test_indexed_handoff_updates_only_cow_and_falls_back_on_failure(sdk):
+    pair = Pair(sdk, mode="client", extent_pages=2, transfer_cls=IndexedTransfer)
+    assert pair.load(pair.publish()) == ({"D"}, set())
+    pair.p.clean_handoffs()
+    source = pair.d.sources["kv"]
+    tx, table = source.public, source.public.table
+    assert {k: v[2] for k, v in table.items()} == {11: 15, 12: 15, 13: 15, 14: 3}
+    target = torch.zeros_like(pair.kv)
+    try:
+        for _ in range(2):
+            source.gather(target, np.array([[44, 0], [57, 1]], dtype=np.int64))
+        assert table.updates == 4 and tx.indexed == [True, True]
+        source.clone([(14, 21)])
+        source.mirror(pair.kv, [(14, 58, 1)])
+        assert table.updates == 6 and table[14][2] == 7 and table[21][2] == 3
+        source.release(21)
+        assert 21 not in table
+        table.reject = True
+        source.clone([(11, 21)])
+        assert not table
+        source.gather(target, np.array([[84, 0], [58, 1]], dtype=np.int64))
+        assert not tx.indexed[-1]
+        assert torch.equal(target[0, :2], pair.kv.view(-1, 16)[[0, 14]])
+    finally:
+        source.close()
+    assert not any(pair.ds.refcounts.values())
+
+
+def test_indexed_seal_updates_surviving_aliases_only(sdk, monkeypatch):
+    monkeypatch.setenv("HISPARSE_PRIVATE_TAIL_BYTES", "512")
+    monkeypatch.setenv("HISPARSE_ASYNC_SEAL_DEPTH", "2")
+    tx = IndexedTransfer(sdk.HiSparseStore(Transport(), 4096))
+    source = SourceLayer(tx, 4, 16, 8)
+    data = torch.arange(128, dtype=torch.uint8).view(2, 4, 16)
+    try:
+        source.mirror(data, [(4, 16, 4), (0, 4, 2)])
+        source.mirror(data, [(2, 6, 1)])
+        assert tx.table[1][2] == 7
+        source.mirror(data, [(3, 7, 1)])
+        assert tx.table[1][1].complete
+        source.clone([(1, 2), (1, 3)])
+        source.clone([(4, 1)])
+        source.share(2, "public")
+        assert tx.table[1] == tx.table[4]
+        assert tx.table[2] == tx.table[3]
+        assert tx.table[2][1] is source.pages[2].ref
+        assert tx.table[2][1].key != tx.table[1][1].key
+    finally:
+        source.close()
+    assert not tx.table and tx.tail_pool.used == 0
 
 
 @pytest.mark.parametrize("length", [1, 4, 8, 13, 16])
@@ -1202,13 +1292,20 @@ def _cold_and_seal(sdk, monkeypatch, extent_pages, cold_kind="page", *, confirm=
             plan = [(source, 0), (latest, 1)]
             if i:
                 plan.append((dest[0] * rows, 2))
-            layer.gather(hot, plan)
+            layer.gather(hot, np.asarray(plan, dtype=np.int64))
             if i:
                 assert torch.equal(hot[0, 2], data[0, 0])
             assert torch.equal(hot[0, 0], data[q, i % rows])
             assert torch.equal(hot[0, 1], data[pages + i // rows, i % rows])
         after = store.native_read_stats()
         layer.close()
+        if os.getenv("HISPARSE_NATIVE_INDEX") == "required":
+            stats = store.profile_snapshot()
+            assert stats.get("read_index_batches", 0) == steps
+            assert not stats.get("read_index_declines", 0)
+            if d.transfer.merge_tails:
+                remote_rows = steps + (steps - 1) + steps // rows
+                assert stats["read_index_bytes"] == remote_rows * 584
         if not config:
             assert len(transport.intervals) == steps
             assert sum(len(batch) for _, batch in transport.intervals) == 2 * steps + 1
