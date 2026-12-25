@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from functools import cached_property
@@ -116,16 +115,12 @@ class SourceLayer:
         guard: TransferGuard | None = None,
     ):
         from hisparse_onload import RowLayout
+        from hisparse_onload.batch_groups import SharedLayerBatch
 
         self.public = transfer
-        self.batch_layers = (
-            os.getenv("HISPARSE_BATCH_SHARED_LAYERS") == "1"
-            and transfer.scoped_reads
-            and transfer.host_cache is None
-            and transfer.staged_cache is None
-        )
         self.guard = guard if guard is not None else TransferGuard()
         self.layout = RowLayout.linear(page_rows, row_bytes)
+        self.layer_batch = SharedLayerBatch(transfer, self.layout)
         self.row_bytes = row_bytes
         self.page_rows = page_rows
         self.full_mask = (1 << page_rows) - 1
@@ -438,15 +433,17 @@ class SourceLayer:
 
     def gather_layers(self, destination, pairs, followers) -> bool:
         """Share one validated plan and read batch across compatible destinations."""
-        if not self.batch_layers:
+        if not self.layer_batch.enabled:
             return False
         followers = tuple(followers)
+        if not self.layer_batch.allows(len(pairs), len(followers) + 1):
+            return False
         for source, tensor in followers:
             if (
                 not isinstance(source, SourceLayer)
                 or source.guard is not self.guard
                 or source.public is not self.public
-                or source.page_rows != self.page_rows
+                or source.layout != self.layout
                 or tensor.shape[:2] != destination.shape[:2]
                 or tensor.device != destination.device
             ):

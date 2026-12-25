@@ -138,9 +138,16 @@ class HostPlanExporter:
             ).tolist()
 
         src, dst, valid = snapshot[:3]
-        if np.any((valid < 0) | (valid > capacity)):
+        width = int(valid.max(initial=0))
+        if width > capacity or valid.min(initial=0) < 0:
             raise ValueError("Invalid HiSparse swap counts")
-        selected = (np.arange(capacity) < valid[:, None]) & (src >= 0) & (dst >= 0)
+        if not width:
+            return []
+        selected = (
+            (np.arange(width) < valid[:, None])
+            & (src[:, :width] >= 0)
+            & (dst[:, :width] >= 0)
+        )
         row, col = np.nonzero(selected)
         output = [src[row, col], dst[row, col]]
         if requests is not None:

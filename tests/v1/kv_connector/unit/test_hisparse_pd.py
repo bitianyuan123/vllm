@@ -8,6 +8,7 @@ import os
 import sys
 from contextlib import ExitStack
 from pathlib import Path
+from threading import get_ident
 from time import perf_counter_ns
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -55,6 +56,7 @@ class Transport(NativeKVFixture):
     def __init__(self):
         super().__init__()
         self.intervals = []
+        self.read_threads = []
         self.grants = {}
         self.prepared = []
         self.committed = []
@@ -88,6 +90,7 @@ class Transport(NativeKVFixture):
     def native_read_intervals(self, mode, intervals, *, trusted):
         assert trusted == (mode == "client")
         self.intervals.append((mode, tuple(intervals)))
+        self.read_threads.append(get_ident())
         self.unbound.update(
             k for k, _, _ in intervals if not any(k in g for g in self.grants.values())
         )
@@ -150,6 +153,177 @@ def test_shared_layer_batch_preserves_per_request_rows(sdk, monkeypatch, mode):
             layers[0].gather_layers(hot[:, 0], plan, followers)
         assert len(endpoint.intervals) == 1
         assert torch.all(hot == 255)
+
+
+class CPUResidencyDevice:
+    """Single hot slot per request, using the device plugin's resolver ABI."""
+
+    stats_dtype = torch.int64
+
+    @classmethod
+    def get_hisparse_backend_cls(cls):
+        return f"{cls.__module__}.{cls.__name__}"
+
+    def check_available(self):
+        pass
+
+    def create_cache_ops(self, runtime):
+        return self
+
+    def hisparse_resolve_residency(
+        self,
+        host,
+        hot,
+        hot_blocks,
+        logical,
+        topk,
+        resident,
+        lru,
+        states,
+        stride,
+        limit,
+        stats,
+        attention,
+        attn_stride,
+        requests,
+        blocks,
+        size,
+        valid,
+        src,
+        dst,
+        counts,
+        *device_rows,
+    ):
+        src[:, 0] = blocks[requests, 0] * size + logical[:, 0]
+        dst[:, 0] = hot_blocks[requests, 0] * size
+        counts.copy_(resident[states, 0] != src[:, 0])
+        resident[states, 0] = src[:, 0]
+        attention.copy_(dst)
+
+
+@pytest.mark.parametrize("mode", ["worker", "client"])
+@pytest.mark.parametrize("batch_layers", ["0", "1", "auto"])
+def test_decode_group_submits_only_misses_on_forward_thread(
+    sdk, monkeypatch, mode, batch_layers
+):
+    from vllm.model_executor.layers.attention.sparse_mla_attention import (
+        SparseMLACommonMetadata,
+    )
+    from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+    from vllm.v1.hisparse import backend
+    from vllm.v1.hisparse.external_source import PageSourcePool
+    from vllm.v1.hisparse.plan_export import HostPlanExporter
+    from vllm.v1.hisparse.runtime import (
+        HiSparseCacheHandle,
+        HiSparseRuntime,
+        ResolvedHiSparseConfig,
+    )
+
+    def ids(values):
+        return torch.tensor(values, dtype=torch.int32)
+
+    monkeypatch.setenv("HISPARSE_BATCH_SHARED_LAYERS", batch_layers)
+    monkeypatch.setenv("HISPARSE_LAYER_BATCH_BYTES", "32")
+    monkeypatch.setattr(backend, "current_platform", CPUResidencyDevice)
+    endpoint = Transport()
+    store = sdk.HiSparseStore(
+        endpoint,
+        4096,
+        native_read_mode=mode,
+        native_read_trusted=mode == "client",
+        integrity_mode="standard",
+    )
+    pool = PageSourcePool(PageTransfer(store, profile=True), HostPlanExporter())
+    data = torch.arange(256, dtype=torch.uint8).reshape(2, 2, 4, 16)
+    blocks = ids([[1], [2]])
+    metadata = SparseMLACommonMetadata(
+        num_reqs=2,
+        max_query_len=1,
+        max_seq_len=4,
+        num_actual_tokens=2,
+        num_decode_tokens=2,
+        query_start_loc=ids([0, 1, 2]),
+        slot_mapping=ids([7, 11]),
+        block_table=blocks,
+        block_size=4,
+        req_id_per_token=ids([0, 1]),
+        topk_tokens=1,
+    )
+    empty = torch.empty
+    with (
+        ExitStack() as cleanup,
+        patch.object(torch.accelerator, "current_stream"),
+        patch.object(torch, "Stream") as stream,
+        patch.object(torch, "Event"),
+        patch.object(
+            torch, "empty", lambda *a, pin_memory=False, **kw: empty(*a, **kw)
+        ),
+    ):
+        cleanup.callback(pool.close)
+        group = HiSparseMLAIndexGroup(
+            ids([[0], [1]]),
+            ids([[0], [0]]),
+            ids([1, 1]),
+            stream(),
+            torch.Event(),
+            torch.Event(),
+            True,
+            num_layers=2,
+        )
+        for layer in range(2):
+            runtime = HiSparseRuntime(
+                ResolvedHiSparseConfig(top_k=1, device_buffer_size=4, max_union_rows=1),
+                2,
+                16,
+                torch.uint8,
+                "cpu",
+                index_group=group.hisparse_group,
+                copy_stream=group.side_stream,
+            )
+            group.hisparse_group = runtime.index_group
+            runtime.bind_hot_cache(
+                torch.zeros(192, dtype=torch.uint8),
+                byte_offset=0,
+                block_stride=64,
+                num_blocks=3,
+                block_size=4,
+                block_table=blocks,
+            )
+            host = torch.empty((8, 4, 16), dtype=torch.uint8, device="meta")
+            source = pool.bind_layer(host)
+            cleanup.callback(source.close)
+            source.mirror(data[layer], [(0, 4, 8)])
+            runtime.external_source = source
+            runtime.bind_host_cache(host)
+            runtime.request_state_indices = ids([1, 0])
+            cache = HiSparseCacheHandle(runtime)
+            cache.all_context_pages_on_device = False
+            cache.host_block_table = blocks
+            cache.index_group_caches = group.caches
+            group.caches.append(cache)
+
+        cold = 1 if batch_layers == "1" else 2
+        partial = 2 if batch_layers == "0" else 1
+        for second, expected in ((1, cold), (1, cold), (2, cold + partial)):
+            logical = ids([[0], [second]])
+            group.prepare_for_batch(0, metadata)
+            for layer, cache in enumerate(group.caches):
+                indices = group.convert_logical_to_physical_topk(
+                    layer,
+                    logical,
+                    metadata,
+                    block_stride_rows=None,
+                    return_valid_counts=False,
+                )
+                hot = cache.runtime.hot.cache.view(-1, 16)
+                assert torch.equal(hot[indices[:, 0]], data[layer, [0, 1], [0, second]])
+            assert endpoint.read_threads == [get_ident()] * expected
+            assert store.window_used == 0
+        assert sum(n for _, batch in endpoint.intervals for _, _, n in batch) == 96
+        assert pool.stats()["resolver"]["packed_plans"] == 3
+        if batch_layers == "auto":
+            assert pool.stats()["read_layer_auto_join"] == 1
+            assert pool.stats()["read_layer_auto_separate"] == 1
 
 
 class ConfirmedTransport(Transport, ConfirmedKVFixture):
