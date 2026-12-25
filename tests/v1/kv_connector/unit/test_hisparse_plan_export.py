@@ -64,6 +64,24 @@ def test_export_preserves_big_offsets_and_rejects_an_unmapped_request():
         HostPlanExporter("implicit")
 
 
+def test_uniform_native_plan_owns_rows_and_filters_negative_padding():
+    from collections import Counter
+
+    plan = HostPlanExporter("packed")
+    plan.counters = Counter()
+    src = torch.tensor([[2**36, 3, -1], [7, 8, -1]])
+    dst = torch.tensor([[9, 10, -1], [11, 12, -1]], dtype=torch.int32)
+    rows = MissRows(src, dst, torch.tensor([2, 2]))
+    expected = HostPlanExporter("compact").decode(rows)
+    packed = plan.decode(rows, array_min=4)
+    src[1, 1] = -1
+    dst[0, 0] = -1
+    assert packed.dtype == np.int64 and packed.flags.c_contiguous
+    assert packed.tolist() == expected
+    assert plan.decode(rows, array_min=4) == [[3, 10], [7, 11]]
+    assert plan.counters["uniform_miss_plans"] == 1
+
+
 def test_subbatch_resolver_views_are_disjoint_and_contiguous():
     slab = torch.full((7, 9), -1, dtype=torch.int32)
     rows = MissRows.bind(slab[2:5])

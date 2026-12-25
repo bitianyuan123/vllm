@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Exercise the real scheduler, page source and SDK with a memory KV transport."""
 
+import hashlib
 import importlib.util
 import json
 import os
 import sys
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 from threading import get_ident
 from time import perf_counter_ns
@@ -18,18 +20,18 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.sampling_params import SamplingParams
 from vllm.v1.hisparse.external_prefix import PrefixLayout, PrefixScheduler, PrefixWorker
 from vllm.v1.hisparse.external_source import SourceLayer
 from vllm.v1.hisparse.request_handoff import RequestSnapshot
-from vllm.v1.request import Request
 
-pytest.importorskip("hisparse_onload")
+if not (os.getenv("HISPARSE_PD_CONFIG") or os.getenv("HISPARSE_PD_SDK_ROOT")):
+    pytest.importorskip("hisparse_onload")
 from hisparse_onload import PageTransfer, open_store
 from hisparse_onload.testing import (
     Buffer,
     ConfirmedKVFixture,
     NativeKVFixture,
+    fail_native_rows,
     load_test_sdk,
 )
 
@@ -117,6 +119,7 @@ def test_shared_layer_batch_preserves_per_request_rows(sdk, monkeypatch, mode):
     from vllm.v1.hisparse.plan_export import HostPlanExporter
 
     monkeypatch.setenv("HISPARSE_BATCH_SHARED_LAYERS", "1")
+    monkeypatch.setenv("HISPARSE_SCOPED_READS", "1")
     endpoint = Transport()
     store = sdk.HiSparseStore(
         endpoint,
@@ -241,6 +244,25 @@ class CPUResidencyDevice:
 def test_decode_group_submits_only_misses_on_forward_thread(
     sdk, monkeypatch, mode, batch_layers, native_probe
 ):
+    _exercise_decode_group(sdk, monkeypatch, mode, batch_layers, native_probe)
+
+
+@pytest.mark.parametrize("route", ["native", "indexed"])
+def test_failed_group_read_blocks_attention_and_retries_next_forward(
+    sdk, monkeypatch, route
+):
+    monkeypatch.setenv("HISPARSE_SCOPED_READS", "1")
+    monkeypatch.setenv("HISPARSE_NATIVE_ROWS", "required")
+    monkeypatch.setenv("HISPARSE_NATIVE_ROWS_MIN", "1")
+    monkeypatch.setenv(
+        "HISPARSE_NATIVE_INDEX", "required" if route == "indexed" else "0"
+    )
+    _exercise_decode_group(sdk, monkeypatch, "worker", "1", False, fail=route)
+
+
+def _exercise_decode_group(
+    sdk, monkeypatch, mode, batch_layers, native_probe, *, fail=None
+):
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
         SparseMLACommonMetadata,
     )
@@ -258,9 +280,12 @@ def test_decode_group_submits_only_misses_on_forward_thread(
         return torch.tensor(values, dtype=torch.int32)
 
     monkeypatch.setenv("HISPARSE_BATCH_SHARED_LAYERS", batch_layers)
+    monkeypatch.setenv("HISPARSE_SCOPED_READS", "1")
     monkeypatch.setenv("HISPARSE_LAYER_BATCH_BYTES", "32")
     monkeypatch.setattr(backend, "current_platform", CPUResidencyDevice)
     endpoint = Transport()
+    if fail:
+        transport = fail_native_rows(endpoint, [(0, 1, 1, 0), (0, 2, 2, 1)], 64)
     store = sdk.HiSparseStore(
         endpoint,
         4096,
@@ -354,6 +379,35 @@ def test_decode_group_submits_only_misses_on_forward_thread(
             cache.index_group_caches = group.caches
             group.caches.append(cache)
 
+        if fail:
+
+            def convert(layer):
+                return group.convert_logical_to_physical_topk(
+                    layer,
+                    ids([[0], [1]]),
+                    metadata,
+                    block_stride_rows=None,
+                    return_valid_counts=False,
+                )
+
+            for attempt in (1, 2):
+                group.prepare_for_batch(0, metadata)
+                with pytest.raises(TimeoutError, match=fail + " READ timed out"):
+                    convert(0)
+                with pytest.raises(RuntimeError, match="group READ failed"):
+                    convert(1)
+                assert store.window_used == 0 and not endpoint.intervals
+                assert torch.all(group.hisparse_group.device_global_indices == -1)
+                for cache in group.caches:
+                    assert not torch.any(cache.runtime.hot.cache)
+                indexed = attempt if fail == "indexed" else 0
+                assert transport.ReadIndexedRows.call_count == indexed
+                assert (
+                    transport.PlanIndexedRows.return_value.release.call_count == indexed
+                )
+                assert endpoint.native_read_rows.call_count == attempt - indexed
+            return
+
         cold = 1 if batch_layers == "1" else 2
         partial = 2 if batch_layers == "0" else 1
         for second, expected in ((1, cold), (1, cold), (2, cold + partial)):
@@ -425,6 +479,9 @@ class IndexedTransfer(PageTransfer):
 
 
 def request(rid, length, params):
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.request import Request
+
     return Request(
         rid,
         list(range(length)),
@@ -1145,6 +1202,11 @@ def test_pd_grants_cold_and_seal(sdk, monkeypatch):
     _cold_and_seal(sdk, monkeypatch, 1)
 
 
+def test_pd_worker_cold_and_seal(sdk, monkeypatch):
+    """Start at the worker's snapshot boundary, without importing the engine."""
+    _cold_and_seal(sdk, monkeypatch, 1, worker_only=True)
+
+
 @pytest.mark.parametrize(
     "confirm,identity", [(False, False), (True, False), (True, True)]
 )
@@ -1162,7 +1224,9 @@ def test_pd_extent_first_read_each_parent(sdk, monkeypatch):
     _cold_and_seal(sdk, monkeypatch, 3, "parent")
 
 
-def _cold_and_seal(sdk, monkeypatch, extent_pages, cold_kind="page", *, confirm=None):
+def _cold_and_seal(
+    sdk, monkeypatch, extent_pages, cold_kind="page", *, confirm=None, worker_only=False
+):
     """Touch each logical history page once and read each newly sealed page."""
     config = os.getenv("HISPARSE_PD_CONFIG")
     device = torch.device(os.getenv("HISPARSE_TEST_DEVICE", "cpu"))
@@ -1251,19 +1315,27 @@ def _cold_and_seal(sdk, monkeypatch, extent_pages, cold_kind="page", *, confirm=
         }
         width = p.sources["kv"].extent_pages
         assert len(parents) == (pages + width - 1) // width
-        snapshot = RequestSnapshot.parse(
-            layout,
-            request(
-                "P", length, {"hisparse_pd": {"mode": "publish", "ticket": ticket}}
-            ),
-        )
+        if worker_only:
+            digest = hashlib.sha256(np.arange(length, dtype="<u4")).hexdigest()
+            snapshot = RequestSnapshot(ticket, 1, length, digest, True)
+        else:
+            snapshot = RequestSnapshot.parse(
+                layout,
+                request(
+                    "P", length, {"hisparse_pd": {"mode": "publish", "ticket": ticket}}
+                ),
+            )
         p.pending = (snapshot.plan(layout, "P", (ids, ids)),)
         publishing = perf_counter_ns()
         p.flush()
         published = perf_counter_ns()
         p.sources["kv"].close()
-        decoder = RequestSnapshot.parse(
-            layout, request("D", length + 1, snapshot.receipt())
+        decoder = (
+            replace(snapshot, publish=False)
+            if worker_only
+            else RequestSnapshot.parse(
+                layout, request("D", length + 1, snapshot.receipt())
+            )
         )
         dest = ids[::-1]
         accepting = perf_counter_ns()
@@ -1337,6 +1409,7 @@ def _cold_and_seal(sdk, monkeypatch, extent_pages, cold_kind="page", *, confirm=
                 json.dumps(
                     {
                         "mode": store.native_read_mode,
+                        "entry": "worker_snapshot" if worker_only else "request",
                         "cold_kind": cold_kind,
                         "logical_pages": pages,
                         "extent_pages": width,

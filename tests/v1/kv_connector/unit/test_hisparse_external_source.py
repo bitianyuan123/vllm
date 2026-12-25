@@ -556,6 +556,8 @@ class TestExternalSource(unittest.TestCase):
             )
 
     def test_runtime_routes_sparse_misses_by_stable_request_slot(self):
+        from hisparse_onload import batch_groups
+
         try:
             from vllm.v1.hisparse.runtime import HiSparseRuntime, _SharedTopKState
         except ModuleNotFoundError as exc:
@@ -603,10 +605,11 @@ class TestExternalSource(unittest.TestCase):
 
         has_miss = True
         runtime.cache_ops = SimpleNamespace(hisparse_resolve_residency=native_resolve)
-        transfer = source.pages[1].transfer
         with (
             patch.object(torch.accelerator, "current_stream", return_value=Mock()),
-            patch.object(transfer, "gather", wraps=transfer.gather) as gather,
+            patch.object(
+                batch_groups, "gather_scoped", wraps=batch_groups.gather_scoped
+            ) as gather,
         ):
 
             def resolve(state_indices, req_ids, first_request=0, *, resident=False):
@@ -636,8 +639,8 @@ class TestExternalSource(unittest.TestCase):
                 self.assertEqual(slots.flatten().tolist(), [0, 1, 2, -1])
                 self.assertEqual(
                     [
-                        (c.kwargs["request_id"], c.args[4])
-                        for c in gather.call_args_list
+                        (request, item[4])
+                        for _, request, item in gather.call_args.args[0]
                     ],
                     [("31", [(0, 0), (2, 2)]), ("7", [(1, 1)])],
                 )
@@ -648,7 +651,7 @@ class TestExternalSource(unittest.TestCase):
             with patch("vllm.v1.hisparse.runtime._ubatch_key", return_value=1):
                 resolve([99, 7, 31], [1, 0, 1, -1], first_request=1)
                 self.assertEqual(
-                    [c.kwargs["request_id"] for c in gather.call_args_list], ["31", "7"]
+                    [request for _, request, _ in gather.call_args.args[0]], ["31", "7"]
                 )
             self.assertEqual(set(runtime.index_group.external_plans), {None, 1})
             self.assertEqual(set(runtime._layer_ready_events), {None, 1})

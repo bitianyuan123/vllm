@@ -142,10 +142,24 @@ class HostPlanExporter:
 
         src, dst, valid = snapshot[:3]
         width = int(valid.max(initial=0))
-        if width > capacity or valid.min(initial=0) < 0:
+        shortest = int(valid.min(initial=width))
+        if width > capacity or shortest < 0:
             raise ValueError("Invalid HiSparse swap counts")
         if not width:
             return []
+        if (
+            requests is None
+            and array_min
+            and shortest == width
+            and batch * width >= array_min
+        ):
+            result = np.empty((batch, width, 2), dtype=np.int64)
+            result[:, :, 0] = src[:, :width]
+            result[:, :, 1] = dst[:, :width]
+            if result.min() >= 0:
+                if self.counters is not None:
+                    self.counters["uniform_miss_plans"] += 1
+                return result.reshape(-1, 2)
         selected = (
             (np.arange(width) < valid[:, None])
             & (src[:, :width] >= 0)

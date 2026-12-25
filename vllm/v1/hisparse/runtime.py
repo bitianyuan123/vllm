@@ -1088,12 +1088,16 @@ class HiSparseRuntime:
         hot = self.hot
         shared = self.index_group.shared_topk
         if self.external_source is not None:
+            group = self.index_group
+            ubatch = _ubatch_key()
+            plans = group.external_plans.get(ubatch)
+            key = shared_rows.start, shared_rows.stop
+            if plans is None or (plan := plans.get(key)) is None:
+                raise RuntimeError("HiSparse group READ failed or was not prepared")
             try:
-                plans = self.index_group.external_plans[_ubatch_key()]
-                key = shared_rows.start, shared_rows.stop
-                if isinstance(plans[key], MissRows):
-                    plans[key] = self.external_source.prepare_misses(
-                        plans[key],
+                if isinstance(plan, MissRows):
+                    plan = self.external_source.prepare_misses(
+                        plan,
                         req_id_per_token=req_id_per_token,
                         state_indices=(
                             self.request_state_indices[first_request:]
@@ -1101,16 +1105,20 @@ class HiSparseRuntime:
                             else None
                         ),
                     )
+                    plans[key] = plan
                 if followers:
                     batch = getattr(self.external_source, "gather_layers", None)
                     if callable(batch):
                         targets = ((r.external_source, r.hot.cache) for r in followers)
-                        if batch(hot.cache, plans[key], targets) is True:
+                        if batch(hot.cache, plan, targets) is True:
                             return True
-                self.external_source.gather(hot.cache, plans[key])
+                self.external_source.gather(hot.cache, plan)
             except Exception:
+                plans.pop(key, None)
+                for runtime in (group.leader, *group.followers):
+                    runtime._swap_staged[ubatch] = False
                 if not self.external_source.poisoned:
-                    self.index_group.device_global_indices.fill_(-1)
+                    group.device_global_indices.fill_(-1)
                 raise
             return False
         self.cache_ops.hisparse_gather_compact(
