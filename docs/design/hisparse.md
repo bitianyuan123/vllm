@@ -238,6 +238,57 @@ HISPARSE_TEST_DEVICE=cpu HISPARSE_PRIVATE_TAIL_BYTES=0 \
   python -m pytest -q -rs tests/v1/kv_connector/unit/test_hisparse_external_source.py -k pd_
 ```
 
+#### Admission cost and grant lifetime
+
+On the producer, a multi-block mirror in one layer can commit the
+payloads first and prepare their client READs together. P can still
+read those versions during chunked prefill. The optimization applies
+to client READ with materialized immutable pages. A partially writable
+local tail uses the regular write protocol. Handoff retires the grants
+of exclusive pages together before sealing their sources. Keep
+`HISPARSE_WRITE_PIPELINE` at zero for the synchronous control or select
+2 or 4 to overlap private indexer writeback. The request root becomes
+visible only after all these writes have completed.
+
+On D, the main KV references use one admission plan, with independently
+releasable groups for each public prefix binding and a separate group
+for the private history. These groups can share one physical grant if
+they refer to the same authorized version. A temporary group holds the
+indexer during restoration. D orders indexer blocks by their local
+destination within each layer and uses explicit row offsets into a
+bounded tensor view. This lets the issuer join an indexer READ across
+public and private sources without copying the holes between blocks.
+
+| Setting | Effect on the client READ path |
+| --- | --- |
+| `HISPARSE_PD_INDEX_BATCH` | At most 1–1024 indexer blocks per temporary group, default 128. The SDK byte window also bounds each group. |
+| `HISPARSE_PD_GRANT_KEYS` | Limit keys per grant call, up to 1024. Defaults to the client transport batch size. |
+| `HISPARSE_PD_PIPELINE=0` | Default. A single indexer group can join main KV admission. Several groups are loaded and released before admitting the full main KV set. |
+| `HISPARSE_PD_PIPELINE=1` | With preauthorized client READ, start the KV plan after preparing the first indexer batch. Overlap subsequent KV chunks with indexer restoration. Wait for the plan before confirming ownership. |
+| `HISPARSE_PD_LAYER_KEYS` | Size of each pipeline chunk in distinct references. This is a count limit, independent of model layer boundaries. |
+| `HISPARSE_PD_JOIN_READS=0` | Disable cross-scope data transfer grouping for comparison. Authorization and visibility rules stay unchanged. |
+
+Both the SDK and Worker have their own RPC and capacity limits.
+The number of live grants scales with the number of retained objects.
+For example, 10 GiB of 36 KiB pages requires at least 291,272 main KV
+objects, before indexer, tail padding, duplicate versions or per-port
+registration charges. A 128-key limit requires at least 2,276 prepare
+calls for a cold set of that size. An 8,192-entry budget cannot hold
+the full set. Size for the main KV and the largest overlapping temporary
+indexer group. If the initial combined reservation does not fit, D can
+restore the indexer serially and retry the main KV separately. If the
+main set does not fit, the request cannot run with this policy. The
+implementation never publishes a partially authorized page table.
+
+With `HISPARSE_PROFILE=1`, compare `claim_ns`, `plan_ns`,
+`grant_and_index_ns`, `confirm_ns` and `install_ns` in the receiver
+log. Check client counters for grant calls, registration bytes, active
+grants, READ bytes and time waiting for the background job. Count the
+overlap once. Report the first user-visible token separately from the
+delay between the token emitted by P and the next token emitted by D.
+If the router streams P's token immediately, D admission can be visible
+in that gap even when it does not affect time to first token.
+
 ### External source and indexer ownership
 
 The scheduler keeps its existing host blocks, device leases, residency

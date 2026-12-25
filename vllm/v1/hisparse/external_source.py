@@ -97,6 +97,7 @@ class SourceLayer:
         from hisparse_onload import RowLayout
 
         self.public = transfer
+        self.batch_mirror_reads = False
         self.device_reader = device_reader
         self.guard = guard if guard is not None else TransferGuard()
         self.layout = RowLayout.linear(page_rows, row_bytes)
@@ -147,6 +148,14 @@ class SourceLayer:
         from hisparse_onload.private_tail import PrivateTail
 
         pending = {}
+        batch_reads = (
+            self.batch_mirror_reads
+            and len(changes) > 1
+            and (
+                self.public.tail_pool is None
+                or all(len(rows) == self.page_rows for rows in changes.values())
+            )
+        )
 
         def entries():
             for block, rows in changes.items():
@@ -172,6 +181,8 @@ class SourceLayer:
                     owner = self.public.store.private_request()
                     try:
                         writer = self.public.for_store(owner.store)
+                        if batch_reads:
+                            writer.prepare_writes = False
                     except BaseException:
                         owner.close()
                         raise
@@ -204,6 +215,11 @@ class SourceLayer:
                     refs = self.guard.writes.write_entries(
                         self.public, entries(), self.page_bytes
                     )
+                    if batch_reads:
+                        self.public.pull.prepare_scoped(
+                            ((pending[b][0].store, ref) for b, ref in refs.items()),
+                            origin="write",
+                        )
         except DrainError:
             self.guard.undrained = pending
             raise

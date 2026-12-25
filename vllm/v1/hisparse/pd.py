@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import secrets
 import threading
 import time
@@ -253,6 +254,8 @@ class PrivateBinding:
         self.claim = claim
         self.transfers = {}
         self.release_reads = None
+        self.admission = None
+        self.release_index = None
         self.readers = 1
         self.adopted = False
         self.confirming = False
@@ -265,6 +268,17 @@ class PrivateBinding:
     def hold(self):
         self.readers += 1
 
+    def cancel_admission(self):
+        if self.admission is not None:
+            self.admission.close()
+            self.admission = None
+        self.drop_index()
+
+    def drop_index(self):
+        if self.release_index is not None:
+            self.release_index()
+            self.release_index = None
+
     def drop(self):
         if self.readers == 1:
             if self.confirming:
@@ -273,9 +287,12 @@ class PrivateBinding:
                 self.release_reads()
                 self.release_reads = None
             while self.transfers:
-                reader = next(iter(self.transfers))
-                self.transfers[reader].discard_host_cache()
-                del self.transfers[reader]
+                reader, transfer = self.transfers.popitem()
+                try:
+                    transfer.discard_host_cache()
+                except BaseException:
+                    self.transfers[reader] = transfer
+                    raise
             if self.adopted:
                 self.claim.release()
             else:
@@ -288,9 +305,9 @@ def _blocks(command, layout, start):
         ("source", layout.sources, command.source, layout.source_rows),
         ("index", layout.indexers, command.index, layout.index_rows),
     ):
-        for i in range(start // rows, len(blocks)):
-            valid = min(rows, command.snapshot.length - i * rows)
-            for name in names:
+        for name in names:
+            for i in range(start // rows, len(blocks)):
+                valid = min(rows, command.snapshot.length - i * rows)
                 yield f"{kind}/{name}/{i}", kind, name, blocks[i], valid
 
 
@@ -302,6 +319,12 @@ class HandoffWorker:
         self.copied_source_bytes = 0
         self.moved_source_bytes = 0
         self.sealed_tail_bytes = 0
+        self.index_batch = int(os.getenv("HISPARSE_PD_INDEX_BATCH", "128"))
+        if not 1 <= self.index_batch <= 1024:
+            raise ValueError("HISPARSE_PD_INDEX_BATCH must be in [1, 1024]")
+        if prefix.transfer.pull_foreground:
+            for source in prefix.sources.values():
+                source.batch_mirror_reads = True
 
     def _metadata(self, snap):
         p = self.prefix
@@ -336,6 +359,18 @@ class HandoffWorker:
             data[i, rows * 128 + keep * 4 :].zero_()
         return data.view(-1), packed, packed, pairs, size
 
+    def _write_indexes(self, owner, jobs):
+        p = self.prefix
+        writer = p.transfer.for_store(owner.store, prepare_writes=False)
+
+        def entries():
+            for role, name, block, valid in jobs:
+                args = self._index_payload(name, block, valid)
+                yield role, writer, (role, *args), {}
+
+        size = max(t.nbytes // p.num_device_blocks for t in p.indexers.values())
+        return p.guard.writes.write_entries(writer, entries(), size)
+
     def publish(self, cmd):
         from hisparse_onload.pd import HandoffPending, publish_request
         from hisparse_onload.private_tail import PrivateTail
@@ -347,7 +382,7 @@ class HandoffWorker:
         private, moved = {}, []
         store = p.transfer.store
         owner = None
-        writer = None
+        indexes = []
         try:
             for role, kind, name, block, valid in _blocks(
                 cmd, p.layout, len(keys) * p.layout.rows
@@ -355,12 +390,7 @@ class HandoffWorker:
                 if kind == "index":
                     if owner is None:
                         owner = store.private_request()
-                    if writer is None:
-                        writer = p.transfer.for_store(owner.store, prepare_writes=False)
-                    private[role] = (
-                        owner,
-                        writer.write(role, *self._index_payload(name, block, valid)),
-                    )
+                    indexes.append((role, name, block, valid))
                     continue
                 source = p.sources[name]
                 page = source.pages[block]
@@ -378,7 +408,6 @@ class HandoffWorker:
                         ),
                     )
                 elif page.users == 1 and page.owner and block in cmd.exclusive:
-                    page.transfer.discard_host_cache()
                     private[role] = (page.owner, page.ref)
                     moved.append((source, block))
                     self.moved_source_bytes += page.ref.size
@@ -390,6 +419,14 @@ class HandoffWorker:
                         ref = owner.put(role, bytes(lease.view))
                     self.copied_source_bytes += page.ref.size
                 private[role] = (owner, ref)
+            if indexes:
+                refs = self._write_indexes(owner, indexes)
+                private.update((role, (owner, ref)) for role, ref in refs.items())
+            if moved:
+                p.transfer.discard_scoped_reads(
+                    (layer.pages[b].transfer.store, layer.pages[b].ref)
+                    for layer, b in moved
+                )
         except BaseException as error:
             from hisparse_onload import DrainError
 
@@ -436,20 +473,9 @@ class HandoffWorker:
             or cmd.local > start
         ):
             raise ValueError("HiSparse history or layout changed")
-        entries = tuple(_blocks(cmd, layout, start))
-        if set(claim.shards) != {entry[0] for entry in entries}:
-            raise ValueError("Missing or extra private HiSparse role")
-
-        index_reads, updates = [], []
-        remote = public[cmd.local // layout.rows :]
-        if remote and p.transfer.pull is not None:
-            holds.callback(
-                p.transfer.retain_scoped_reads(
-                    (p.transfer.store, ref)
-                    for key in remote
-                    for ref in claim.public[key].values()
-                )
-            )
+        remaining = set(claim.shards)
+        indexes = {name: [] for name in layout.indexers}
+        updates = []
         for i, key in enumerate(public):
             first = i * layout.rows
             stop = first + layout.rows
@@ -469,9 +495,6 @@ class HandoffWorker:
                 continue
             binding = PrefixBinding(claim.detach_public(key))
             holds.callback(p._drop_temporary, binding)
-            binding.release_reads = p.transfer.retain_read_cache(
-                binding.shards.values()
-            )
             for name in layout.sources:
                 layer = p.sources[name]
                 for pos, block in enumerate(page.source_blocks):
@@ -483,12 +506,14 @@ class HandoffWorker:
                             Page(ref, p.transfer, layer.full_mask, binding=binding),
                         )
                     )
-            index_reads.extend(
-                (p.transfer, cmd.request_id, item)
-                for item in p._index_reads([(page, binding)])
-            )
+            for name in layout.indexers:
+                for pos, block in enumerate(page.index_blocks):
+                    indexes[name].append(
+                        (block, p.transfer, shards[f"index/{name}/{pos}"])
+                    )
 
-        for role, kind, name, block, valid in entries:
+        for role, kind, name, block, valid in _blocks(cmd, layout, start):
+            remaining.remove(role)
             store = claim.store_for(role)
             if store not in private.transfers:
                 private.transfers[store] = p.transfer.for_store(store)
@@ -504,27 +529,106 @@ class HandoffWorker:
                     )
                 )
             else:
-                raw, physical, packed, pairs, size = p._index(name, block)
-                if ref.size != size:
-                    raise ValueError("HiSparse private indexer size mismatch")
-                index_reads.append(
-                    (transfer, cmd.request_id, (ref, raw, packed, physical, pairs))
-                )
+                indexes[name].append((block, transfer, ref))
+        if remaining:
+            raise ValueError("Unexpected private HiSparse role")
+        groups = {}
         for layer, block, page in updates:
             layer._check_page(block)
             if page.ref.size != layer.page_bytes or block in layer.pages:
                 raise ValueError("Invalid or busy HiSparse destination page")
-        private.release_reads = p.transfer.retain_scoped_reads(
-            (claim.store_for(role), ref) for role, ref in claim.shards.items()
-        )
-        return index_reads, updates
+            groups.setdefault(page.binding, []).append((page.transfer.store, page.ref))
+        return indexes, groups, updates
+
+    def _index_batches(self, request_id, indexes):
+        p = self.prefix
+        budget = p.transfer.store.window_bytes
+        batch = []
+        used = 0
+        for name, refs in indexes.items():
+            if not refs:
+                continue
+            refs.sort(key=lambda row: row[0])
+            if not 0 < refs[0][0] <= refs[-1][0] < p.num_device_blocks:
+                raise ValueError("Invalid indexer destination")
+            pos = 0
+            while pos < len(refs):
+                first = refs[pos][0]
+                raw, physical, packed, pairs, size = p._index(name, first)
+                stride = len(pairs) * physical.page_bytes
+                end = pos + 1
+                while end < len(refs) and end - pos < self.index_batch:
+                    if (refs[end][0] - first) * stride + raw.numel() > budget:
+                        break
+                    end += 1
+                extent = (refs[end - 1][0] - first) * stride + raw.numel()
+                target = torch.as_strided(raw, (extent,), (1,))
+                if batch and (
+                    len(batch) + end - pos > self.index_batch
+                    or used + (end - pos) * size > budget
+                ):
+                    yield batch
+                    batch = []
+                    used = 0
+                for block, tx, ref in refs[pos:end]:
+                    if ref.size != size:
+                        raise ValueError("HiSparse indexer size mismatch")
+                    base = (block - first) * len(pairs)
+                    rows = [(i, base + j) for i, j in pairs]
+                    batch.append(
+                        (tx, request_id, (ref, target, packed, physical, rows))
+                    )
+                    used += size
+                pos = end
+        if batch:
+            yield batch
+
+    def _restore(self, request_id, private, indexes, groups):
+        from hisparse_onload.batch_groups import gather_scoped
+
+        tx = self.prefix.transfer
+        total = sum(map(len, indexes.values()))
+        history = list(groups.values())
+        admitted = False
+        pipeline = tx.pd_pipeline
+
+        def assign(releases):
+            for binding, release in zip(groups, releases, strict=True):
+                binding.release_reads = release
+
+        for reads in self._index_batches(request_id, indexes):
+            index = [(reader.store, item[0]) for reader, _, item in reads]
+            if len(index) == total and not pipeline:
+                try:
+                    releases = tx.retain_read_groups([*history, index])
+                except BufferError:
+                    logger.debug("P/D READ budget requires serial index import")
+                else:
+                    private.release_index = releases.pop()
+                    assign(releases)
+                    admitted = True
+            if not admitted:
+                private.release_index = tx.retain_scoped_reads(index)
+                if pipeline and private.admission is None:
+                    try:
+                        private.admission = tx.begin_read_groups(history)
+                    except BufferError:
+                        pipeline = False
+                        logger.debug("No P/D READ budget for concurrent KV admission")
+            gather_scoped(reads)
+            private.drop_index()
+        if private.admission is not None:
+            assign(private.admission.finish())
+            private.admission = None
+        elif not admitted and history:
+            assign(tx.retain_read_groups(history))
 
     def _accept(self, cmd):
         from hisparse_onload import DrainError
-        from hisparse_onload.batch_groups import gather_scoped
         from hisparse_onload.pd import HandoffPending, claim_request
 
         p = self.prefix
+        started = time.perf_counter_ns()
         nonce = secrets.token_hex(32)
         for attempt in range(3):
             try:
@@ -534,14 +638,24 @@ class HandoffWorker:
                 if attempt == 2:
                     p.guard.prefix_releases.append(PrivateBinding(error.handle))
                     raise
+        claimed = time.perf_counter_ns()
         with ExitStack() as holds:
             private = PrivateBinding(claim)
             holds.callback(p._drop_temporary, private)
             try:
-                reads, updates = self._plan(cmd, claim, private, holds)
-                gather_scoped(reads)
-            except DrainError:
-                p._undrained_holds.append(holds.pop_all())
+                indexes, groups, updates = self._plan(cmd, claim, private, holds)
+                planned = time.perf_counter_ns()
+                self._restore(cmd.request_id, private, indexes, groups)
+                restored = time.perf_counter_ns()
+            except BaseException as error:
+                if isinstance(error, DrainError):
+                    p._undrained_holds.append(holds.pop_all())
+                    raise
+                try:
+                    private.cancel_admission()
+                except BaseException as exc:
+                    p._undrained_holds.append(holds.pop_all())
+                    raise DrainError("P/D admission rollback unconfirmed") from exc
                 raise
             private.confirming = True
             for attempt in range(3):
@@ -551,6 +665,7 @@ class HandoffWorker:
                 except (OSError, RuntimeError, BufferError):
                     if attempt == 2:
                         raise
+            confirmed = time.perf_counter_ns()
             installed = []
             try:
                 for layer, block, page in updates:
@@ -562,6 +677,19 @@ class HandoffWorker:
                     layer.release(block)
                 raise
             p.verified_pages[cmd.request_id] = len(claim.public_keys)
+        if p.transfer.profile:
+            logger.info(
+                "HiSparse P/D receive kv=%d index=%d domains=%d claim_ns=%d "
+                "plan_ns=%d grant_and_index_ns=%d confirm_ns=%d install_ns=%d",
+                len(updates),
+                sum(map(len, indexes.values())),
+                len(private.transfers),
+                claimed - started,
+                planned - claimed,
+                restored - planned,
+                confirmed - restored,
+                time.perf_counter_ns() - confirmed,
+            )
 
     def receive(self, cmd):
         from hisparse_onload import DrainedWriteError

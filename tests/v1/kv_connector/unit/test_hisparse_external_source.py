@@ -536,9 +536,8 @@ class TestExternalSource(unittest.TestCase):
 
         self._check_pd_history(PageTransfer(self.connect()))
 
-    def test_pd_adopted_client_reads_drain_after_cow(self):
+    def _pd_loopback(self, mode, entries=4096):
         from hisparse_onload import PageTransfer, ReadPolicy
-        from hisparse_onload.testing import load_test_sdk
 
         if self.device.type != "cpu" or os.environ.get("HISPARSE_DS_CONFIG"):
             self.skipTest("Two-rail CPU loopback only")
@@ -550,25 +549,93 @@ class TestExternalSource(unittest.TestCase):
                 raise
             self.skipTest(str(exc))
 
-        for mode in ("staged", "required"):
-            with self.subTest(mode=mode), direct_mock():
-                channel, reader = setup(mode, source="prepared")
-                producer = load_test_sdk().HiSparseStore(
-                    channel.kv,
-                    65536,
-                    namespace="ds-client-loopback",
-                    integrity_mode="standard",
-                )
-                self.transfer = PageTransfer(producer)
-                tx = PageTransfer(reader, read_policy=ReadPolicy("exact"))
-                self._check_pd_history(tx)
-                self.assertFalse(channel.kv.imported)
-                self.assertFalse(channel.kv.regions)
-                self.assertFalse(any(channel.kv.refcounts.values()))
-                self.assertEqual(tx.stats()["pull_ds_released"], 7)
-                tx.close_reads()
+        channel, reader = setup(mode, source="prepared", entries=entries)
+        return (
+            channel.kv,
+            PageTransfer(reader, read_policy=ReadPolicy("exact")),
+            direct_mock(),
+        )
 
-    def _check_pd_history(self, tx):
+    def test_pd_adopted_client_reads_drain_after_cow(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.testing import load_test_sdk
+
+        for mode in ("staged", "required"):
+            for batch, pipeline, capacity in (
+                (128, 0, 6),
+                (128, 0, 5),
+                (128, 1, 5),
+                (1, 0, 5),
+                (1, 1, 5),
+                (1, 1, 3),
+            ):
+                with (
+                    self.subTest(mode=mode, batch=batch, pipeline=pipeline),
+                    patch.dict(
+                        os.environ,
+                        HISPARSE_PD_INDEX_BATCH=str(batch),
+                        HISPARSE_PD_PIPELINE=str(pipeline),
+                        HISPARSE_PD_LAYER_KEYS="2",
+                        HISPARSE_PD_GRANT_KEYS="128",
+                        HISPARSE_PD_JOIN_READS="1",
+                    ),
+                ):
+                    kv, tx, direct = self._pd_loopback(mode, capacity)
+                    producer = load_test_sdk().HiSparseStore(
+                        kv,
+                        65536,
+                        namespace="ds-client-loopback",
+                        integrity_mode="standard",
+                    )
+                    self.transfer = PageTransfer(producer)
+                    with direct:
+                        self._check_pd_history(tx, batch, capacity)
+                    self.assertFalse(kv.imported)
+                    self.assertFalse(kv.regions)
+                    self.assertFalse(any(kv.refcounts.values()))
+                    self.assertEqual(
+                        tx.stats()["pull_ds_released"], 2 if capacity < 4 else 7
+                    )
+                    tx.close_reads()
+
+    @patch.dict(os.environ, HISPARSE_WRITE_PIPELINE="2")
+    def test_pd_prefill_retires_exclusive_read_grants_together(self):
+        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+        from vllm.v1.core.kv_cache_utils import KVCacheBlock
+        from vllm.v1.hisparse.pd import Handoff, HandoffWorker, RequestSnapshot
+
+        kv, tx, _ = self._pd_loopback("staged")
+        layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("i",)), "mla")
+        source = self.layer(tx)
+        rows = torch.arange(192, dtype=torch.uint8).view(3, 4, 16)
+        index = torch.ones((8, 4, 132), dtype=torch.uint8)
+        prefix = PrefixWorker(layout, tx, {"kv": source}, {"i": index}, 8)
+        snap = RequestSnapshot(uuid4().hex, 12, "origin", (), True)
+        blocks = KVCacheBlocks(
+            tuple([KVCacheBlock(i, 1) for i in range(1, 4)] for _ in range(2))
+        )
+        producer = HandoffWorker(prefix)
+        self.addCleanup(producer.senders.close)
+        source.mirror(rows, [(0, 4, 12)])
+        self.assertEqual(tx.stats()["pull_ds_prepare_calls"], 1)
+        self.assertEqual(len(kv.regions), 3)
+        restored = torch.zeros_like(rows)
+        source.gather(restored, [(4 + i, i) for i in range(12)])
+        torch.testing.assert_close(restored, rows)
+        original = [page.ref.key for page in source.pages.values()]
+        producer.publish(Handoff.bind(layout, "p", snap, blocks))
+        self.assertEqual(producer.moved_source_bytes, 192)
+        self.assertEqual(producer.copied_source_bytes, 0)
+        self.assertFalse(kv.regions)
+        self.assertEqual(tx.stats()["pull_ds_granted"], 3)
+        self.assertEqual(tx.stats()["pull_retire_calls"], 1)
+        producer.senders.close()
+        self.assertEqual(tx.stats()["pull_ds_release_calls"], 1)
+        tx.close_reads()
+        self.assertEqual(tx.store.handoff_status(snap.ticket), "cancelled")
+        self.assertFalse(set(original).intersection(kv.objects))
+
+    def _check_pd_history(self, tx, batch=None, capacity=None):
         from vllm.sampling_params import SamplingParams
         from vllm.v1.core.kv_cache_manager import KVCacheBlocks
         from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -633,23 +700,47 @@ class TestExternalSource(unittest.TestCase):
         incoming = KVCacheBlocks(
             (
                 [KVCacheBlock(i, 1) for i in range(7, 11)],
-                [KVCacheBlock(i, 1) for i in (5, 6)],
+                [KVCacheBlock(i, 1) for i in (6, 4)],
             )
         )
         self.assertEqual(d_schedule.allocate("d", incoming, 14), 1)
         receives, sending = d_schedule.commands([], None)
         self.assertEqual(sending, ())
         dst = self.layer(tx)
-        other = torch.full_like(index, 42)
+        padded = torch.full((8, 9, 132), 42, dtype=index.dtype, device=self.device)
+        other = padded[:, :8]
         decoded = PrefixWorker(layout, tx, {"kv": dst}, {"i": other}, 8)
         receiver = HandoffWorker(decoded)
+        if capacity is not None and capacity < 4:
+            with self.assertRaises(BufferError):
+                receiver.receive(receives[0])
+            self.assertFalse(dst.pages)
+            self.assertFalse(decoded.finished)
+            self.assertEqual(tx.store.handoff_status(snapshot.ticket), "aborted")
+            controller.senders.close()
+            for b in (1, 2):
+                src.release(b)
+            return
         receiver.receive(receives[0])
         self.assertEqual(decoded.drain(), ({"d"}, set()))
         controller.senders.close()
         for b in (1, 2):
             src.release(b)
-        self.assertTrue(torch.equal(other[5], index[1]))
-        tail = other[6].view(-1)
+        if batch is not None:
+            stats = tx.stats()
+            self.assertEqual(stats["pull_ds_released"], 2)
+            self.assertEqual(stats["pull_ds_live"], 4)
+            self.assertEqual(stats["pull_calls"], 1 if batch > 1 else 2)
+            if batch > 1:
+                self.assertEqual(
+                    stats["pull_ds_prepare_calls"], 1 if capacity == 6 else 2
+                )
+            elif tx.pd_pipeline:
+                self.assertEqual(stats["pull_pd_pipeline_requests"], 1)
+        self.assertTrue(torch.equal(other[6], index[1]))
+        self.assertTrue((other[5] == 42).all())
+        self.assertTrue((padded[:, 8] == 42).all())
+        tail = other[4].view(-1)
         original = index[2].view(-1)
         self.assertTrue(torch.equal(tail[:768], original[:768]))
         self.assertTrue(torch.equal(tail[1024:1048], original[1024:1048]))
