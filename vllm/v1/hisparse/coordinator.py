@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -110,6 +110,7 @@ class HiSparseCoordinator:
         # Spec decode step tokens an import needs beyond its sequence.
         self.import_step_tokens = import_step_tokens
         self.prompt_prefix_only = False
+        self.host_prefix_bound: Callable[[Request, int], int] | None = None
         self.num_reprefillable_tokens = num_reprefillable_tokens
         groups = kv_cache_config.kv_cache_groups
 
@@ -606,6 +607,24 @@ class HiSparseCoordinator:
                 budget,
             )
 
+    def owns_host_block(self, request_id: str, index: int, block: KVCacheBlock) -> bool:
+        """Discount only this request's own outstanding write-back pin."""
+        if block.block_hash is not None or block.block_id <= 0:
+            return False
+        state = self.request_states.get(request_id)
+        tid = state.in_flight_transfers.get(index) if state else None
+        if tid is None:
+            return block.ref_cnt == 1
+        transfer = self.pending_transfers.get(tid)
+        return (
+            block.ref_cnt == 2
+            and transfer is not None
+            and not transfer.is_restore
+            and transfer.request_state is state
+            and transfer.page == (request_id, index)
+            and transfer.host_block is block
+        )
+
     def publish_when_host_synced(
         self,
         request: Request,
@@ -620,6 +639,8 @@ class HiSparseCoordinator:
             return
         if self.prompt_prefix_only:
             num_computed_tokens = min(num_computed_tokens, request.num_prompt_tokens)
+        if self.host_prefix_bound is not None:
+            num_computed_tokens = self.host_prefix_bound(request, num_computed_tokens)
         # A lookahead hash arrives only once the tokens after its page are known.
         num_computed_tokens = min(
             num_computed_tokens,

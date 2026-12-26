@@ -635,6 +635,132 @@ class TestExternalSource(unittest.TestCase):
         self.assertEqual(tx.store.handoff_status(snap.ticket), "cancelled")
         self.assertFalse(set(original).intersection(kv.objects))
 
+    @patch.dict(
+        os.environ,
+        HISPARSE_PD_EXTENT_PAGES="3",
+        HISPARSE_PD_PUBLIC_PAGES="0",
+        HISPARSE_WRITE_PIPELINE="2",
+    )
+    def test_pd_private_extents(self):
+        for mode in ("staged", "required"):
+            for shared in (True, False):
+                with self.subTest(mode=mode, shared=shared):
+                    self._check_pd_extent(mode, shared)
+
+    def _check_pd_extent(self, mode, shared):
+        from dataclasses import replace
+
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.testing import load_test_sdk
+
+        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+        from vllm.v1.core.kv_cache_utils import KVCacheBlock
+        from vllm.v1.hisparse.pd import (
+            Handoff,
+            HandoffScheduler,
+            HandoffWorker,
+            RequestSnapshot,
+        )
+
+        kv, tx, direct = self._pd_loopback(mode)
+        producer = PageTransfer(
+            load_test_sdk().HiSparseStore(
+                kv, 65536, namespace="ds-client-loopback", integrity_mode="standard"
+            )
+        )
+        layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("i",)), "mla")
+        src, dst = self.layer(producer), self.layer(tx)
+        index = (
+            torch.arange(8 * 4 * 132, device=self.device)
+            .to(torch.uint8)
+            .view(8, 4, 132)
+        )
+        other = torch.zeros_like(index)
+        p = HandoffWorker(PrefixWorker(layout, producer, {"kv": src}, {"i": index}, 8))
+        self.addCleanup(p.senders.close)
+        d = HandoffWorker(PrefixWorker(layout, tx, {"kv": dst}, {"i": other}, 8))
+        snap = RequestSnapshot(uuid4().hex, 12, "origin", (), True)
+        blocks = KVCacheBlocks(
+            tuple(
+                [KVCacheBlock(i, 2 if shared else 1) for i in range(1, 4)]
+                for _ in range(2)
+            )
+        )
+        schedule = HandoffScheduler(layout)
+        schedule.requests["p"] = snap
+        runs = schedule.mirror_runs([("p", 0, 12)], lambda _: blocks)
+        self.assertEqual(runs, () if shared else ((1, 2, 3),))
+        p.plan_mirrors(runs)
+        data = torch.arange(192, dtype=torch.uint8, device=self.device).view(3, 4, 16)
+        src.mirror(data, [(0, 4, 12)])
+        refs = [page.ref for page in src.pages.values()]
+        self.assertEqual(len({ref.key for ref in refs}), 3 if shared else 1)
+        restored = torch.zeros_like(data)
+        src.gather(restored, [(i + 4, i) for i in range(12)])
+        torch.testing.assert_close(restored, data)
+        p.publish(Handoff.bind(layout, "p", snap, blocks))
+        self.assertEqual(p.extent_objects, 1)
+        self.assertEqual(p.copied_source_bytes, 192 if shared else 0)
+        self.assertEqual(len(src.pages), 3 if shared else 0)
+        with direct:
+            d.receive(Handoff("d", replace(snap, producer=False), (4, 6, 8), (3, 1, 2)))
+            p.senders.close()
+            src.close()
+            torch.testing.assert_close(other[[3, 1, 2]], index[1:4])
+            self.assertEqual(tx.stats()["pull_ds_live"], 1)
+            self.assertEqual(dst.pages[6].ref.size, 192)
+            if not shared:
+                self.assertEqual(dst.pages[6].ref, refs[0])
+            restored.zero_()
+            dst.gather(
+                restored,
+                [
+                    (b * 4 + i, j * 4 + i)
+                    for j, b in enumerate((4, 6, 8))
+                    for i in range(4)
+                ],
+            )
+            torch.testing.assert_close(restored, data)
+            dst.clone([(6, 9)])
+            dst.release(4)
+            dst.release(8)
+            self.assertEqual(tx.stats()["pull_ds_live"], 1)
+            dst.mirror(torch.full_like(data, 37), [(0, 25, 1)])
+            self.assertEqual(dst.pages[6].ref.size, 64)
+            dst.gather(
+                restored,
+                [
+                    (b * 4 + i, j * 4 + i)
+                    for j, b in enumerate((6, 9))
+                    for i in range(4)
+                ],
+            )
+            expected = data[1].clone()
+            expected[1].fill_(37)
+            torch.testing.assert_close(restored[0], expected)
+            torch.testing.assert_close(restored[1], data[1])
+            dst.close()
+            tx.close_reads()
+        self.assertFalse(kv.imported)
+        self.assertFalse(kv.regions)
+        self.assertFalse(any(kv.refcounts.values()))
+
+    def test_pd_extent_directory_rejects_invalid_ranges(self):
+        from vllm.v1.hisparse.pd_extents import extent_table
+
+        layout = PrefixLayout((0, 4, ("kv",)), (1, 4, ("i",)), "mla")
+        for records in (
+            [["kv", 0, 2]],
+            [["kv", 2, 2]],
+            [["kv", 1, 3]],
+            [["kv", 1, 2]] * 2,
+            [["kv", True, 2]],
+            [["i", 1, 2]],
+            [None],
+        ):
+            with self.subTest(records=records), self.assertRaises(ValueError):
+                extent_table(records, layout, 4, 15, 2)
+
     def _check_pd_history(self, tx, batch=None, capacity=None):
         from vllm.sampling_params import SamplingParams
         from vllm.v1.core.kv_cache_manager import KVCacheBlocks

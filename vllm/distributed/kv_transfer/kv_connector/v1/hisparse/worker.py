@@ -543,6 +543,7 @@ class HiSparseConnectorWorker:
                     for command in metadata.pd_receives:
                         self.handoff.receive(command)
                     self.handoff.pending = metadata.pd_offers
+                    self.handoff.plan_mirrors(metadata.pd_extents)
             self.prefix.pending = metadata.prefix_saves
         if num_tokens:
             for source in self.external_sources:

@@ -379,7 +379,15 @@ class PrefixWorker:
                     return False
                 if isinstance(local.ref, PrivateTail):
                     source.guard.poll_seals(drain=True)
-                if (ref.digest, ref.size) != (local.ref.digest, local.ref.size):
+                if local.extent_index is not None:
+                    with local.transfer.store.acquire_read(local.ref) as lease:
+                        data = local.view(lease.view, source.page_bytes)
+                        if (
+                            ref.size != len(data)
+                            or hashlib.sha256(data).hexdigest() != ref.digest
+                        ):
+                            return False
+                elif (ref.digest, ref.size) != (local.ref.digest, local.ref.size):
                     return False
         for name in self.layout.indexers:
             for i, block in enumerate(page.index_blocks):

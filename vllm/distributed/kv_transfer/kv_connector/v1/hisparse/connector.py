@@ -74,6 +74,7 @@ class HiSparseConnectorMetadata(KVConnectorMetadata):
     finished_prefix_requests: tuple[str, ...] = ()
     pd_receives: tuple[Handoff, ...] = ()
     pd_offers: tuple[Handoff, ...] = ()
+    pd_extents: tuple[tuple[int, ...], ...] = ()
 
 
 @dataclass
@@ -209,12 +210,12 @@ class HiSparseConnectorScheduler:
         loads, saves, releases = (None, (), ())
         if self.external is not None:
             loads, saves = self.external.commands(self.requests, scheduled_requests)
-        receives, offers = (), ()
+        receives, offers, extents = (), (), ()
         if self.handoff is not None:
             assert self.external is not None and self.external.manager is not None
-            receives, offers = self.handoff.commands(
-                scheduled_requests, self.external.manager.get_blocks
-            )
+            get_blocks = self.external.manager.get_blocks
+            receives, offers = self.handoff.commands(scheduled_requests, get_blocks)
+            extents = self.handoff.mirror_runs(scheduled_requests, get_blocks)
         if self.released_sources:
             releases = tuple(self.released_sources)
             self.released_sources.clear()
@@ -235,6 +236,7 @@ class HiSparseConnectorScheduler:
             else (),
             receives,
             offers,
+            extents,
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
@@ -374,6 +376,8 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
             pool = coordinator.host_manager.block_pool
             if not isinstance(pool, SharedEventQueueBlockPool):
                 raise ValueError("External HiSparse requires host block release events")
+            if self.connector_scheduler.handoff is not None:
+                self.connector_scheduler.handoff.bind(kv_cache_manager, coordinator)
             coordinator.prompt_prefix_only = True
             pool.released_sources = self.connector_scheduler.released_sources
 

@@ -1102,3 +1102,59 @@ def _read_first_sparse_rows(source, blocks, logical):
         ids([2]),
     )
     return hot[0, [2, 0]]
+
+
+def test_pd_extent_transfer_pins_and_local_prefix_limit(monkeypatch):
+    from tests.v1.core.test_prefix_caching import (
+        HISPARSE_BLOCK_SIZE,
+        _allocate_scheduled,
+        _publish_hisparse_pages,
+        make_hisparse_kv_cache_manager,
+        make_request,
+        sha256,
+    )
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+    from vllm.v1.hisparse.external_prefix import PrefixLayout
+    from vllm.v1.hisparse.pd import HandoffScheduler, RequestSnapshot
+
+    monkeypatch.setenv("HISPARSE_PD_PUBLIC_PAGES", "1")
+    monkeypatch.setenv("HISPARSE_PD_EXTENT_PAGES", "4")
+    init_none_hash(sha256)
+    rows = HISPARSE_BLOCK_SIZE
+    manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
+    coord = get_hisparse_coordinator(manager)
+    host = coord.host_group_id
+    assert host is not None
+    layout = PrefixLayout(
+        (host, rows, ("kv",)), (0 if host else 1, rows, ("idx",)), "mla"
+    )
+    handoff = HandoffScheduler(layout)
+    handoff.bind(manager, coord)
+    tokens = list(range(4 * rows))
+    request = make_request("pd", tokens, rows, sha256)
+    request.kv_transfer_params = {"hisparse_pd": {"role": "prefill"}}
+    handoff.requests["pd"] = RequestSnapshot(
+        "ticket", len(tokens), "salt", ("first",), True
+    )
+    assert _allocate_scheduled(manager, request, num_new_tokens=len(tokens))
+    blocks = manager.get_blocks("pd").blocks[host]
+    assert len(blocks) == 4 and blocks[1].ref_cnt == 2
+    scheduled = [("pd", 0, len(tokens))]
+    expected = tuple(block.block_id for block in blocks[1:])
+    assert handoff.mirror_runs(scheduled, manager.get_blocks) == (expected,)
+    assert not coord.owns_host_block("pd", 0, blocks[1])
+    coord.host_manager.block_pool.touch([blocks[1]])
+    assert not coord.owns_host_block("pd", 1, blocks[1])
+    coord.host_manager.block_pool.free_blocks([blocks[1]])
+    _publish_hisparse_pages(manager)
+    assert [b.block_hash is not None for b in blocks] == [True, False, False, False]
+    assert handoff.mirror_runs(scheduled, manager.get_blocks) == (expected,)
+    manager.free(request)
+    warm = make_request("warm", tokens, rows, sha256)
+    assert _allocate_scheduled(manager, warm, num_new_tokens=len(tokens))
+    _publish_hisparse_pages(manager)
+    manager.free(warm)
+    hit = make_request("hit", tokens, rows, sha256)
+    assert manager.get_computed_blocks(hit)[1] > rows
+    hit.kv_transfer_params = {"hisparse_pd": {"role": "decode"}}
+    assert manager.get_computed_blocks(hit)[1] == rows

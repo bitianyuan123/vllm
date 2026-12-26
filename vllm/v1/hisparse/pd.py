@@ -18,6 +18,7 @@ import numpy as np
 import torch
 
 from vllm.logger import init_logger
+from vllm.v1.hisparse import pd_extents
 from vllm.v1.hisparse.external_prefix import PrefixBinding
 from vllm.v1.hisparse.external_source import Page
 
@@ -47,7 +48,7 @@ class Handoff:
     exclusive: frozenset[int] = frozenset()
 
     @classmethod
-    def bind(cls, layout, req_id, snapshot, allocation, local=0):
+    def bind(cls, layout, req_id, snapshot, allocation, local=0, owns=None):
         ids = allocation.get_block_ids()
 
         def blocks(group, rows):
@@ -60,8 +61,13 @@ class Handoff:
         exclusive = (
             frozenset(
                 block.block_id
-                for block in allocation.blocks[layout.source_id]
-                if block.ref_cnt == 1 and block.block_hash is None
+                for index, block in enumerate(allocation.blocks[layout.source_id])
+                if index * layout.source_rows >= len(snapshot.keys) * layout.rows
+                and (
+                    owns(req_id, index, block)
+                    if owns
+                    else block.ref_cnt == 1 and block.block_hash is None
+                )
             )
             if snapshot.producer
             else frozenset()
@@ -78,11 +84,39 @@ class Handoff:
 
 class HandoffScheduler:
     def __init__(self, layout: PrefixLayout):
+        from hisparse_onload.extents import extent_pages, public_pages
+
+        self.extent_pages = extent_pages()
+        self.public_pages = public_pages()
         self.layout = layout
+        self.owns = None
         self.requests: dict[str, RequestSnapshot] = {}
         self.offsets: dict[str, int] = {}
         self.receives: dict[str, Handoff] = {}
         self.sent: set[str] = set()
+
+    def bind(self, manager, coordinator):
+        if self.public_pages is not None:
+            manager.local_prefix_bound = self.prefix_bound
+            coordinator.host_prefix_bound = self.prefix_bound
+            self.owns = coordinator.owns_host_block
+
+    def prefix_bound(self, request, tokens):
+        if self.public_pages is not None and "hisparse_pd" in (
+            request.kv_transfer_params or {}
+        ):
+            return min(tokens, self.public_pages * self.layout.rows)
+        return tokens
+
+    def mirror_runs(self, scheduled, get_blocks):
+        return pd_extents.mirror_runs(
+            self.requests,
+            scheduled,
+            get_blocks,
+            self.layout,
+            self.extent_pages,
+            self.owns,
+        )
 
     def _parse(self, request: Request, options):
         producer = options.get("role") == "prefill"
@@ -124,7 +158,9 @@ class HandoffScheduler:
             ticket,
             length,
             digest.hexdigest(),
-            self.layout.keys(history, request.cache_salt),
+            self.layout.keys(
+                history[: self.prefix_bound(request, length)], request.cache_salt
+            ),
             producer,
         )
 
@@ -168,7 +204,13 @@ class HandoffScheduler:
                 and start < snapshot.length <= start + count
             ):
                 offers.append(
-                    Handoff.bind(self.layout, req_id, snapshot, get_blocks(req_id))
+                    Handoff.bind(
+                        self.layout,
+                        req_id,
+                        snapshot,
+                        get_blocks(req_id),
+                        owns=self.owns,
+                    )
                 )
                 self.sent.add(req_id)
         receives, self.receives = self.receives, {}
@@ -308,12 +350,16 @@ def _blocks(command, layout, start):
         for name in names:
             for i in range(start // rows, len(blocks)):
                 valid = min(rows, command.snapshot.length - i * rows)
-                yield f"{kind}/{name}/{i}", kind, name, blocks[i], valid
+                yield f"{kind}/{name}/{i}", kind, name, blocks[i], valid, i
 
 
 class HandoffWorker:
     def __init__(self, prefix: PrefixWorker):
+        from hisparse_onload.extents import extent_pages
+
         self.prefix = prefix
+        self.extent_pages = extent_pages()
+        self.extent_objects = self.extent_blocks = 0
         self.senders = _Senders()
         self.pending: tuple[Handoff, ...] = ()
         self.copied_source_bytes = 0
@@ -325,6 +371,27 @@ class HandoffWorker:
         if prefix.transfer.pull_foreground:
             for source in prefix.sources.values():
                 source.batch_mirror_reads = True
+
+    def plan_mirrors(self, runs):
+        if self.extent_pages == 1 and not runs:
+            return
+        for layer in self.prefix.sources.values():
+            mapping = {}
+            limit = min(
+                self.extent_pages,
+                self.prefix.transfer.store.window_bytes // layer.page_bytes,
+            )
+            if limit > 1:
+                for run in runs:
+                    for offset in range(0, len(run), limit):
+                        blocks = run[offset : offset + limit]
+                        if len(blocks) > 1:
+                            if not mapping.keys().isdisjoint(blocks) or len(
+                                set(blocks)
+                            ) != len(blocks):
+                                raise ValueError("Aliased HiSparse mirror blocks")
+                            mapping.update(dict.fromkeys(blocks, blocks))
+            layer.extent_runs = mapping
 
     def _metadata(self, snap):
         p = self.prefix
@@ -371,6 +438,26 @@ class HandoffWorker:
         size = max(t.nbytes // p.num_device_blocks for t in p.indexers.values())
         return p.guard.writes.write_entries(writer, entries(), size)
 
+    def _copy_blocks(self, cmd, layer, start):
+        from hisparse_onload.private_tail import PrivateTail
+
+        limit = min(
+            self.extent_pages, layer.public.store.window_bytes // layer.page_bytes - 1
+        )
+        stop = min(cmd.snapshot.length // layer.page_rows, start + max(0, limit))
+        run = []
+        for block in cmd.source[start:stop]:
+            page = layer.pages[block]
+            if (
+                page.valid != layer.full_mask
+                or page.extent_index is not None
+                or isinstance(page.ref, PrivateTail)
+                or (page.users == 1 and page.owner and block in cmd.exclusive)
+            ):
+                break
+            run.append(block)
+        return run
+
     def publish(self, cmd):
         from hisparse_onload.pd import HandoffPending, publish_request
         from hisparse_onload.private_tail import PrivateTail
@@ -380,11 +467,14 @@ class HandoffWorker:
         snap = cmd.snapshot
         keys = snap.keys[: p.verified_pages.get(cmd.request_id) or 0]
         private, moved = {}, []
+        metadata = self._metadata(snap)
+        extents = []
+        skip = 0
         store = p.transfer.store
         owner = None
         indexes = []
         try:
-            for role, kind, name, block, valid in _blocks(
+            for role, kind, name, block, valid, pos in _blocks(
                 cmd, p.layout, len(keys) * p.layout.rows
             ):
                 if kind == "index":
@@ -392,11 +482,22 @@ class HandoffWorker:
                         owner = store.private_request()
                     indexes.append((role, name, block, valid))
                     continue
+                if skip:
+                    skip -= 1
+                    continue
                 source = p.sources[name]
                 page = source.pages[block]
                 mask = (1 << valid) - 1
                 if page.valid != mask:
                     raise ValueError("Invalid HiSparse prefill coverage")
+                if run := pd_extents.transfer_run(source, cmd, pos, page):
+                    assert isinstance(page.binding, pd_extents.ExtentOwner)
+                    private[role] = (page.binding.owner, page.ref)
+                    moved.extend((source, b) for b in run)
+                    self.moved_source_bytes += page.ref.size
+                    extents.append([name, pos, len(run)])
+                    skip = len(run) - 1
+                    continue
                 if isinstance(page.ref, PrivateTail):
                     if owner is None:
                         owner = store.private_request()
@@ -415,10 +516,27 @@ class HandoffWorker:
                 else:
                     if owner is None:
                         owner = store.private_request()
-                    with page.transfer.store.acquire_read(page.ref) as lease:
-                        ref = owner.put(role, bytes(lease.view))
-                    self.copied_source_bytes += page.ref.size
+                    run = self._copy_blocks(cmd, source, pos)
+                    if shared := pd_extents.whole_run(source, cmd, pos, page):
+                        with page.transfer.store.acquire_read(page.ref) as lease:
+                            payload = bytes(lease.view)
+                        ref = owner.put(role, payload)
+                        extents.append([name, pos, len(shared)])
+                        skip = len(shared) - 1
+                    elif len(run) > 1:
+                        ref = pd_extents.copy_run(owner, role, source, run)
+                        extents.append([name, pos, len(run)])
+                        skip = len(run) - 1
+                    else:
+                        with page.transfer.store.acquire_read(page.ref) as lease:
+                            payload = bytes(page.view(lease.view, source.page_bytes))
+                        ref = owner.put(role, payload)
+                    self.copied_source_bytes += ref.size
                 private[role] = (owner, ref)
+            if extents:
+                metadata["source_extents"] = extents
+                self.extent_objects += len(extents)
+                self.extent_blocks += sum(entry[2] for entry in extents)
             if indexes:
                 refs = self._write_indexes(owner, indexes)
                 private.update((role, (owner, ref)) for role, ref in refs.items())
@@ -439,7 +557,7 @@ class HandoffWorker:
             sender = publish_request(
                 store,
                 snap.ticket,
-                metadata=self._metadata(snap),
+                metadata=metadata,
                 public_keys=keys,
                 private=private,
             )
@@ -452,12 +570,15 @@ class HandoffWorker:
         self.senders.add(sender)
         logger.info(
             "HiSparse P/D published %d manifests, %d private roles, "
-            "cumulative source bytes moved=%d copied=%d sealed=%d",
+            "cumulative source bytes moved=%d copied=%d sealed=%d "
+            "extent_objects=%d extent_blocks=%d",
             len(keys),
             len(private),
             self.moved_source_bytes,
             self.copied_source_bytes,
             self.sealed_tail_bytes,
+            self.extent_objects,
+            self.extent_blocks,
         )
 
     def _plan(self, cmd, claim, private, holds):
@@ -467,8 +588,16 @@ class HandoffWorker:
         layout = p.layout
         public = claim.public_keys
         start = len(public) * layout.rows
+        metadata = dict(claim.metadata)
+        extents = pd_extents.extent_table(
+            metadata.pop("source_extents", []),
+            layout,
+            start,
+            snap.length,
+            self.extent_pages,
+        )
         if (
-            claim.metadata != self._metadata(snap)
+            metadata != self._metadata(snap)
             or public != snap.keys[: len(public)]
             or cmd.local > start
         ):
@@ -512,8 +641,15 @@ class HandoffWorker:
                         (block, p.transfer, shards[f"index/{name}/{pos}"])
                     )
 
-        for role, kind, name, block, valid in _blocks(cmd, layout, start):
-            remaining.remove(role)
+        for role, kind, name, block, valid, pos in _blocks(cmd, layout, start):
+            index, count = None, 1
+            if kind == "source":
+                first, index, count = extents.get((name, pos), (pos, None, 1))
+                role = f"source/{name}/{first}"
+            if not index and role not in remaining:
+                raise ValueError("Incomplete private HiSparse source")
+            if not index:
+                remaining.remove(role)
             store = claim.store_for(role)
             if store not in private.transfers:
                 private.transfers[store] = p.transfer.for_store(store)
@@ -521,11 +657,22 @@ class HandoffWorker:
             ref = claim.shards[role]
             if kind == "source":
                 layer = p.sources[name]
+                if (
+                    ref.size != layer.page_bytes * count
+                    or ref.size > p.transfer.store.window_bytes
+                ):
+                    raise ValueError("Invalid HiSparse extent size")
                 updates.append(
                     (
                         layer,
                         block,
-                        Page(ref, transfer, (1 << valid) - 1, binding=private),
+                        Page(
+                            ref,
+                            transfer,
+                            (1 << valid) - 1,
+                            binding=private,
+                            extent_index=index,
+                        ),
                     )
                 )
             else:
@@ -535,7 +682,9 @@ class HandoffWorker:
         groups = {}
         for layer, block, page in updates:
             layer._check_page(block)
-            if page.ref.size != layer.page_bytes or block in layer.pages:
+            if (
+                page.extent_index is None and page.ref.size != layer.page_bytes
+            ) or block in layer.pages:
                 raise ValueError("Invalid or busy HiSparse destination page")
             groups.setdefault(page.binding, []).append((page.transfer.store, page.ref))
         return indexes, groups, updates

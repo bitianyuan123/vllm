@@ -14,6 +14,7 @@ from weakref import WeakSet
 
 import torch
 
+from vllm.v1.hisparse.pd_extents import ExtentOwner
 from vllm.v1.hisparse.plan_export import HostPlanExporter, MissRows, check_host_io
 
 if TYPE_CHECKING:
@@ -80,8 +81,15 @@ class Page:
     transfer: PageTransfer
     valid: int
     owner: PrivateRequest | None = None
-    binding: PrefixBinding | PrivateBinding | None = None
+    binding: PrefixBinding | PrivateBinding | ExtentOwner | None = None
     users: int = 0
+    extent_index: int | None = None
+
+    def view(self, data, size):
+        if self.extent_index is None:
+            return data
+        start = self.extent_index * size
+        return data[start : start + size]
 
 
 class SourceLayer:
@@ -98,6 +106,7 @@ class SourceLayer:
 
         self.public = transfer
         self.batch_mirror_reads = False
+        self.extent_runs: dict[int, tuple[int, ...]] = {}
         self.device_reader = device_reader
         self.guard = guard if guard is not None else TransferGuard()
         self.layout = RowLayout.linear(page_rows, row_bytes)
@@ -157,12 +166,38 @@ class SourceLayer:
             )
         )
 
+        grouped = {}
+        if self.extent_runs and len(changes) > 1:
+            for block in changes:
+                run = self.extent_runs.get(block)
+                if (
+                    run
+                    and run[0] == block
+                    and all(
+                        b in changes
+                        and b not in self.pages
+                        and len(changes[b]) == self.page_rows
+                        for b in run
+                    )
+                ):
+                    grouped.update(dict.fromkeys(run, run))
+
         def entries():
             for block, rows in changes.items():
+                run = grouped.get(block)
+                if run:
+                    if block != run[0]:
+                        continue
+                    rows = {
+                        i * self.page_rows + dst: src
+                        for i, b in enumerate(run)
+                        for dst, src in changes[b].items()
+                    }
                 base = self.pages.get(block) if len(rows) < self.page_rows else None
-                written = 0
-                for row in rows:
-                    written |= 1 << row
+                written = self.full_mask if run else 0
+                if not run:
+                    for row in rows:
+                        written |= 1 << row
                 valid = written | (base.valid if base else 0)
                 append_only = (
                     base is not None
@@ -189,12 +224,15 @@ class SourceLayer:
                 pairs = [(src, dst) for dst, src in rows.items()]
                 op_id = f"{self.writer_id}-{next(self.sequence)}"
                 pending[block] = writer, valid, owner, op_id if defer else None
-                args = (op_id, raw, layout, self.layout, pairs, self.page_bytes)
+                size = self.page_bytes * len(run) if run else self.page_bytes
+                args = (op_id, raw, layout, self.layout, pairs, size)
                 options = dict(
                     stream=stream,
                     base_ref=base.ref if base else None,
                     base_store=base.transfer.store if base else None,
                 )
+                if base is not None and base.extent_index is not None:
+                    options["base_offset"] = base.extent_index * self.page_bytes
                 if defer:
                     options.update(
                         tail_valid=valid, tail_exclusive=True, defer_seal=True
@@ -213,7 +251,9 @@ class SourceLayer:
                     refs = {block: writer.write(*args, **options)}
                 else:
                     refs = self.guard.writes.write_entries(
-                        self.public, entries(), self.page_bytes
+                        self.public,
+                        entries(),
+                        self.page_bytes * max(map(len, grouped.values()), default=1),
                     )
                     if batch_reads:
                         self.public.pull.prepare_scoped(
@@ -238,6 +278,18 @@ class SourceLayer:
             if owner is None:
                 page = self.pages[block]
                 page.ref, page.valid = refs[block], valid
+                continue
+            if run := grouped.get(block):
+                binding = ExtentOwner(owner, writer, len(run))
+                for index, dest in enumerate(run):
+                    self.pages[dest] = Page(
+                        refs[block],
+                        writer,
+                        valid,
+                        binding=binding,
+                        users=1,
+                        extent_index=index,
+                    )
                 continue
             if block in self.pages:
                 previous.append(self.pages[block])
@@ -337,7 +389,7 @@ class SourceLayer:
         if page.transfer is self.public and page.owner is None:
             return page.ref
         with page.transfer.store.acquire_read(page.ref) as lease:
-            data = bytes(lease.view)
+            data = bytes(page.view(lease.view, self.page_bytes))
         return self.public.store.put(op_id, data)
 
     def clone(self, copies):
@@ -423,7 +475,14 @@ class SourceLayer:
         reads = []
         for (block, request_slot), rows in by_page.items():
             page = self.pages[block]
-            item = (page.ref, raw, self.layout, layout, rows)
+            src = self.layout
+            if page.extent_index is not None:
+                from hisparse_onload.extents import page_layout
+
+                src = page_layout(
+                    self.layout, page.extent_index, page.ref.size // self.page_bytes
+                )
+            item = (page.ref, raw, src, layout, rows)
             reads.append(
                 (
                     page.ref if isinstance(page.ref, PrivateTail) else page.transfer,

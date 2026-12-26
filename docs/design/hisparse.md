@@ -268,9 +268,27 @@ public and private sources without copying the holes between blocks.
 | `HISPARSE_PD_LAYER_KEYS` | Size of each pipeline chunk in distinct references. This is a count limit, independent of model layer boundaries. |
 | `HISPARSE_PD_JOIN_READS=0` | Disable cross-scope data transfer grouping for comparison. Authorization and visibility rules stay unchanged. |
 
+Set `HISPARSE_PD_EXTENT_PAGES` to a maximum of 1–256 complete private
+source pages per immutable object (default 1). Configure the same
+`HISPARSE_PD_PUBLIC_PAGES` on P and D if only a leading part of the
+prompt should be reusable. An unset limit retains all joint prefix
+candidates. Zero selects a private history. The limit applies only to
+P/D requests. It bounds both host prefix lookup and delayed publication.
+The scheduler discounts only a write-back pin that belongs to the exact
+request, page and block being transferred.
+
+The worker writes eligible new pages together within a layer and a
+scheduled chunk. Aliased pages keep their ownership and use the copy
+path. D checks the directory, restores the indexer separately and points
+each logical page at the corresponding offset in the original object.
+Copy-on-write materializes one logical page. Removing a logical page
+does not revoke the hardware grant for its siblings. Keep width 1 when
+individual physical reclamation or distinct access rights are required.
+The request must have enough window space for its largest object.
+
 Both the SDK and Worker have their own RPC and capacity limits.
 The number of live grants scales with the number of retained objects.
-For example, 10 GiB of 36 KiB pages requires at least 291,272 main KV
+For example, 10 GiB of separate 36 KiB pages requires at least 291,272 main KV
 objects, before indexer, tail padding, duplicate versions or per-port
 registration charges. A 128-key limit requires at least 2,276 prepare
 calls for a cold set of that size. An 8,192-entry budget cannot hold

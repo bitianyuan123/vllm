@@ -186,6 +186,7 @@ class KVCacheManager:
             max_in_flight_tokens = max_model_len
 
         self.enable_caching = enable_caching
+        self.local_prefix_bound: Callable[[Request, int], int] | None = None
         self.enable_kv_cache_events = enable_kv_cache_events
         self.collect_stats = collect_stats
         self.metrics_collector = metrics_collector
@@ -440,6 +441,10 @@ class KVCacheManager:
         # num_computed_tokens to be block-size aligned. Removing this limitation
         # could slightly improve performance in the future.
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
+        if self.local_prefix_bound is not None:
+            max_cache_hit_length = self.local_prefix_bound(
+                request, max_cache_hit_length
+            )
         computed_blocks, num_new_computed_tokens, num_uncached = (
             self.coordinator.find_longest_cache_hit(
                 request.block_hashes, max_cache_hit_length, request.num_tokens
