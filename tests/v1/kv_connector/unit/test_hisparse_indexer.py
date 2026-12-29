@@ -318,7 +318,7 @@ def test_private_source_recycling_without_joint_prefix(model_path, split):
         root_connector.shutdown()
 
 
-@pytest.mark.parametrize("mode", ["auto", "packed", "compact"])
+@pytest.mark.parametrize("mode", ["auto", "packed", "compact", "uva"])
 @pytest.mark.parametrize("fast", [True, False])
 def test_hisparse_plan_options_stay_out_of_store_config(mode, fast):
     pair = children()

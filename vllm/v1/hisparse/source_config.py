@@ -102,9 +102,14 @@ def source_options(transfer: KVTransferConfig | None) -> dict[str, Any] | None:
             "HiSparse P/D requires joint staged DataSystem pages "
             "and kv_load_failure_policy=fail"
         )
-    if extra.get("hisparse_plan_export", "auto") not in ("auto", "compact", "packed"):
+    if extra.get("hisparse_plan_export", "auto") not in (
+        "auto",
+        "compact",
+        "packed",
+        "uva",
+    ):
         raise ValueError(
-            "HiSparse hisparse_plan_export must be auto, compact or packed."
+            "HiSparse hisparse_plan_export must be auto, compact, packed or uva."
         )
     if not isinstance(extra.get("hisparse_device_fast_path", True), bool):
         raise ValueError("HiSparse hisparse_device_fast_path must be a boolean.")

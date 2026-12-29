@@ -7,6 +7,7 @@ from __future__ import annotations
 import threading
 from collections import Counter
 from dataclasses import dataclass
+from time import perf_counter_ns
 
 import numpy as np
 import torch
@@ -23,9 +24,12 @@ class MissRows:
     destination: torch.Tensor
     counts: torch.Tensor
     storage: torch.Tensor | None = None
+    host_storage: torch.Tensor | None = None
 
     @classmethod
-    def bind(cls, buffer: torch.Tensor) -> MissRows:
+    def bind(
+        cls, buffer: torch.Tensor, host_storage: torch.Tensor | None = None
+    ) -> MissRows:
         """Partition a disjoint microbatch slab into three native kernel outputs."""
         batch, stride = buffer.shape
         capacity = stride // 2
@@ -38,6 +42,7 @@ class MissRows:
             flat[n : 2 * n].view(batch, capacity),
             flat[2 * n :],
             flat,
+            host_storage,
         )
 
 
@@ -51,7 +56,7 @@ class HostPlanExporter:
         *,
         device_fast_path: bool = True,
     ):
-        if mode not in ("auto", "compact", "packed") or max_bytes <= 0:
+        if mode not in ("auto", "compact", "packed", "uva") or max_bytes <= 0:
             raise ValueError("Invalid HiSparse plan export mode or size")
         self.device_fast_path = device_fast_path
         self.mode = mode
@@ -79,7 +84,7 @@ class HostPlanExporter:
         size = sum(t.numel() for t in fields)
         width = max(t.element_size() for t in fields)
         if self.mode == "compact" or (
-            self.mode == "auto" and size * width > self.max_bytes
+            self.mode in ("auto", "uva") and size * width > self.max_bytes
         ):
             if self.counters is not None:
                 self.counters["compact_plans"] += 1
@@ -96,7 +101,9 @@ class HostPlanExporter:
         scratch = getattr(self._scratch, "buffer", None)
         if scratch is None or scratch.dtype != packed.dtype or scratch.numel() < size:
             scratch = torch.empty_like(packed, device="cpu", pin_memory=True)
-            if size * width <= self.max_bytes:
+            if size * width <= self.max_bytes or (
+                self.mode == "packed" and size * width <= 16 << 20
+            ):
                 self._scratch.buffer = scratch
         # The returned lists own their data before the next export reuses scratch.
         snapshot = scratch[:size].copy_(packed).numpy()
@@ -107,7 +114,26 @@ class HostPlanExporter:
             offset += t.numel()
         return arrays
 
-    def decode(self, rows: MissRows, *, requests=None, states=None, array_min=0):
+    def decode(
+        self,
+        rows: MissRows,
+        *,
+        requests=None,
+        states=None,
+        array_min=0,
+        native_pairs=False,
+    ):
+        started = (
+            perf_counter_ns()
+            if self.counters is not None and rows.source.is_cuda
+            else 0
+        )
+        result = self._decode(rows, requests, states, array_min, native_pairs, started)
+        if started and self.counters is not None:
+            self.counters["plan_ns"] += perf_counter_ns() - started
+        return result
+
+    def _decode(self, rows, requests, states, array_min, native_pairs, started):
         source, destination, counts = rows.source, rows.destination, rows.counts
         check_host_io(source)
         batch, capacity = source.shape
@@ -123,14 +149,45 @@ class HostPlanExporter:
             ):
                 raise ValueError("Missing HiSparse request to state mapping")
             fields.extend((requests[:batch], states))
-        snapshot = self._snapshot(fields, rows.storage if requests is None else None)
+        dtype = (
+            np.int32
+            if native_pairs and source.dtype == destination.dtype == torch.int32
+            else np.int64
+        )
+        if rows.host_storage is not None:
+            if (
+                self.mode != "uva"
+                or requests is not None
+                or not source.is_cuda
+                or rows.host_storage.shape != (batch, 2 * capacity + 1)
+            ):
+                raise ValueError("Unexpected mapped HiSparse row plan")
+            # Replace the blocking D2H snapshot with the same producer boundary.
+            host = MissRows.bind(rows.host_storage)
+            torch.cuda.current_stream(source.device).synchronize()
+            snapshot = [
+                host.source.numpy(),
+                host.destination.numpy(),
+                host.counts.numpy(),
+            ]
+            if self.counters is not None:
+                self.counters["uva_plans"] += 1
+                self.counters["uva_output_bytes"] += 4 * (
+                    batch + 2 * int(snapshot[2].sum())
+                )
+        else:
+            if self.mode == "uva" and source.is_cuda:
+                raise ValueError("Mapped HiSparse row plan missing host storage")
+            snapshot = self._snapshot(
+                fields, rows.storage if requests is None else None
+            )
         if snapshot is None:
             columns = torch.arange(capacity, device=counts.device)
             selected = (columns < counts[:, None]) & (source >= 0) & (destination >= 0)
             if requests is None:
                 pairs = torch.stack((source, destination), dim=-1)[selected]
                 if array_min and len(pairs) >= array_min:
-                    return np.ascontiguousarray(pairs.cpu().numpy(), dtype=np.int64)
+                    return np.ascontiguousarray(pairs.cpu().numpy(), dtype=dtype)
                 return pairs.tolist()
             row, col = selected.nonzero(as_tuple=True)
             active = requests.index_select(0, row).long()
@@ -141,6 +198,8 @@ class HostPlanExporter:
             ).tolist()
 
         src, dst, valid = snapshot[:3]
+        if started and self.counters is not None:
+            self.counters["plan_wait_ns"] += perf_counter_ns() - started
         width = int(valid.max(initial=0))
         shortest = int(valid.min(initial=width))
         if width > capacity or shortest < 0:
@@ -153,13 +212,33 @@ class HostPlanExporter:
             and shortest == width
             and batch * width >= array_min
         ):
-            result = np.empty((batch, width, 2), dtype=np.int64)
+            result = np.empty((batch, width, 2), dtype=dtype)
             result[:, :, 0] = src[:, :width]
             result[:, :, 1] = dst[:, :width]
             if result.min() >= 0:
                 if self.counters is not None:
                     self.counters["uniform_miss_plans"] += 1
                 return result.reshape(-1, 2)
+        if requests is None and array_min and batch * width >= 32768:
+            count = int(valid.sum())
+            if count >= array_min:
+                # Avoid a dense mask and two int64 index arrays on ragged batches.
+                output_pairs = np.empty((count, 2), dtype=dtype)
+                start = 0
+                for i, n in enumerate(valid.tolist()):
+                    if n:
+                        output_pairs[start : start + n, 0] = src[i, :n]
+                        output_pairs[start : start + n, 1] = dst[i, :n]
+                        start += n
+                if output_pairs.min() < 0:
+                    output_pairs = output_pairs[(output_pairs >= 0).all(axis=1)]
+                if self.counters is not None:
+                    self.counters["ragged_miss_plans"] += 1
+                return (
+                    output_pairs
+                    if len(output_pairs) >= array_min
+                    else output_pairs.tolist()
+                )
         selected = (
             (np.arange(width) < valid[:, None])
             & (src[:, :width] >= 0)
@@ -168,7 +247,7 @@ class HostPlanExporter:
         row, col = np.nonzero(selected)
         output = [src[row, col], dst[row, col]]
         if requests is None and array_min and len(row) >= array_min:
-            return np.stack(output, axis=1, dtype=np.int64)
+            return np.stack(output, axis=1, dtype=dtype)
         if requests is not None:
             req, slots = snapshot[3:]
             ids = req[row]

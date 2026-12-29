@@ -660,12 +660,28 @@ class _SharedTopKState:
         self.valid_topk_counts = torch.empty(max_rows, dtype=torch.int32, device=device)
 
         self.external_storage: torch.Tensor | None = None
+        self.external_host: torch.Tensor | None = None
 
-    def bind_external_storage(self) -> None:
+    def bind_external_storage(self, mapped: bool = False) -> None:
         if self.external_storage is not None:
+            if mapped != (self.external_host is not None):
+                raise ValueError("HiSparse layers must share one plan export mode")
             return
         batch, k = self.swap_host_physical_rows.shape
-        self.external_storage = self.swap_counts.new_empty((batch, 2 * k + 1))
+        shape = (batch, 2 * k + 1)
+        if mapped:
+            if not self.swap_counts.is_cuda or not current_platform.is_cuda():
+                raise ValueError("Mapped HiSparse plans require CUDA")
+            with torch.accelerator.device_index(self.swap_counts.device.index):
+                host = torch.empty(
+                    shape, dtype=torch.int32, device="cpu", pin_memory=True
+                )
+                self.external_storage = (
+                    current_platform.get_accelerator_view_from_cpu_tensor(host)
+                )
+                self.external_host = host
+        else:
+            self.external_storage = self.swap_counts.new_empty(shape)
         rows = MissRows.bind(self.external_storage)
         self.swap_host_physical_rows = rows.source
         self.swap_device_physical_rows = rows.destination
@@ -864,7 +880,9 @@ class HiSparseRuntime:
         # Host-resident pool: the cache itself is the only full-size store;
         # every allocated slot is written before the indexer can select it.
         if self.external_source is not None:
-            self.index_group.shared_topk.bind_external_storage()
+            self.index_group.shared_topk.bind_external_storage(
+                getattr(self.external_source, "map_miss_buffer", False) is True
+            )
             rows = kv_cache.numel() // self.row_width
             self._host_cache = torch.empty(
                 (1, self.row_width), dtype=self.kv_dtype, device="cpu"
@@ -1024,7 +1042,11 @@ class HiSparseRuntime:
         if self.external_source is not None:
             check_host_io(topk_indices)
             assert shared.external_storage is not None
-            plan = MissRows.bind(shared.external_storage[shared_rows])
+            host = shared.external_host
+            plan = MissRows.bind(
+                shared.external_storage[shared_rows],
+                host[shared_rows] if host is not None else None,
+            )
             group.external_plans.setdefault(_ubatch_key(), {})[
                 shared_rows.start, shared_rows.stop
             ] = plan

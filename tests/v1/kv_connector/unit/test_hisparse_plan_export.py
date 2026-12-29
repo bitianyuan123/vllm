@@ -115,3 +115,26 @@ def test_profile_distinguishes_device_direct_and_compact_plans():
         "packed_input_bytes": 40,
         "compact_plans": 1,
     }
+
+
+@pytest.mark.parametrize("mode", ["auto", "packed", "compact", "uva"])
+def test_native_int32_ragged_plan_retains_order_and_owns_data(mode):
+    batch, width = 32, 2048
+    slab = torch.full((batch, 2 * width + 1), -1, dtype=torch.int32)
+    rows = MissRows.bind(slab)
+    rows.source.copy_(torch.arange(batch * width).reshape(batch, width))
+    rows.destination.copy_(rows.source + 77)
+    rows.counts.copy_(torch.arange(batch) * 64)
+    rows.destination[11, 2] = -1
+    expected = HostPlanExporter("compact").decode(rows)
+    result = HostPlanExporter(mode).decode(rows, array_min=1, native_pairs=True)
+    slab.fill_(-1)
+    assert result.dtype == np.int32 and result.flags.c_contiguous
+    assert result.tolist() == expected
+
+
+def test_native_pairs_preserve_int64_source_offsets():
+    plan = HostPlanExporter("packed")
+    rows = MissRows(torch.tensor([[2**34]]), torch.tensor([[1]]), torch.tensor([1]))
+    packed = plan.decode(rows, array_min=1, native_pairs=True)
+    assert packed.tolist() == [[2**34, 1]]

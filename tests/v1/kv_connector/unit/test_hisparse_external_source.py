@@ -135,6 +135,46 @@ class TestExternalSource(unittest.TestCase):
         source.close()
         self.assertEqual(transfer.tail_pool.used, 0)
 
+    @patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="512", HISPARSE_TAIL_BATCH="1")
+    def test_batched_private_append_excludes_shared_and_sealed_pages(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.private_tail import PrivateTail
+        from hisparse_onload.testing import fixture_store
+
+        tx = PageTransfer(fixture_store(4096), profile=True)
+        source = self.layer(tx)
+        kv = torch.arange(192, dtype=torch.uint8).reshape(3, 4, 16)[::2]
+        source.mirror(kv, [(0, 4, 1), (4, 8, 1)])
+        source.mirror(kv, [(1, 5, 1), (5, 9, 1)])
+        self.assertEqual(tx.stats()["write_tail_batch_rows"], 2)
+        source.clone([(1, 3)])
+        source.mirror(kv, [(2, 6, 1), (6, 10, 1)])
+        self.assertEqual(source.pages[3].valid, 3)
+        source.mirror(kv, [(3, 7, 1), (7, 11, 1)])
+        self.assertEqual(tx.stats()["write_tail_batches"], 1)
+        self.assertNotIsInstance(source.pages[1].ref, PrivateTail)
+        out = torch.empty_like(kv)
+        source.gather(out, [(i + 4, i) for i in range(8)])
+        self.assertTrue(torch.equal(kv, out))
+
+    @patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="512", HISPARSE_TAIL_BATCH="1")
+    def test_failed_tail_batch_does_not_publish_masks(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.testing import fixture_store
+
+        tx = PageTransfer(fixture_store(4096), profile=True)
+        source = self.layer(tx)
+        kv = torch.arange(128, dtype=torch.uint8).reshape(2, 4, 16)
+        source.mirror(kv, [(0, 4, 1), (4, 8, 1)])
+        with (
+            patch("hisparse_onload.tail_batch.write_blocks", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            source.mirror(kv, [(1, 5, 1), (5, 9, 1)])
+        self.assertEqual([page.valid for page in source.pages.values()], [1, 1])
+        source.mirror(kv, [(1, 5, 1), (5, 9, 1)])
+        self.assertEqual([page.valid for page in source.pages.values()], [3, 3])
+
     def test_failed_group_leaves_reused_tail_owner_readable(self):
         from hisparse_onload import PageTransfer
         from hisparse_onload.testing import fixture_store

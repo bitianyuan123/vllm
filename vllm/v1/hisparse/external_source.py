@@ -252,9 +252,38 @@ class SourceLayer:
             for i in range(0, len(blocks) - 1, self.extent_pages):
                 yield blocks[i : i + self.extent_pages]
 
+    def _append_tails(self, changes, raw, layout, stream) -> bool:
+        write_batch = getattr(self.public, "write_tail_batch", None)
+        if not callable(write_batch) or len(changes) < 2:
+            return False
+        updates = []
+        for block, rows in changes.items():
+            page = self.pages.get(block)
+            if (
+                page is None
+                or page.users != 1
+                or len(rows) != 1
+                or isinstance(rows, range)
+            ):
+                return False
+            dst, src = next(iter(rows.items()))
+            updates.append((page.ref, page.transfer, page.valid, dst, src))
+        with self.guard:
+            refs = write_batch(self.public, raw, layout, self.layout, updates, stream)
+        if refs is None:
+            return False
+        for block, ref in zip(changes, refs, strict=True):
+            page = self.pages[block]
+            page.ref, page.valid = ref, ref.mask
+            self.install_page(block, page)
+        return True
+
     def _write(self, changes, raw, layout, stream):
         from hisparse_onload import DrainError
         from hisparse_onload.private_tail import PrivateTail
+
+        if self._append_tails(changes, raw, layout, stream):
+            return
 
         pending: dict[
             int,
@@ -646,6 +675,14 @@ class SourceLayer:
     def poisoned(self) -> bool:
         return self.guard.error is not None
 
+    @property
+    def map_miss_buffer(self) -> bool:
+        if self.guard.exporter.mode != "uva":
+            return False
+        if getattr(self.public, "request_affinity", False):
+            raise ValueError("Mapped HiSparse plans require request-independent reads")
+        return True
+
     def prepare_misses(
         self,
         rows: MissRows,
@@ -660,6 +697,7 @@ class SourceLayer:
             else None,
             states=state_indices,
             array_min=self.native_rows_min,
+            native_pairs=getattr(self.public, "indexed_pairs", False) is True,
         )
 
     def gather_compact(self, destination, source_rows, destination_rows, counts):
