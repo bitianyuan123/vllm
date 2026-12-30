@@ -175,6 +175,86 @@ class TestExternalSource(unittest.TestCase):
         source.mirror(kv, [(1, 5, 1), (5, 9, 1)])
         self.assertEqual([page.valid for page in source.pages.values()], [3, 3])
 
+    @patch.dict(
+        os.environ,
+        HISPARSE_PRIVATE_TAIL_BYTES="512",
+        HISPARSE_TAIL_BATCH="1",
+        HISPARSE_TAIL_BOUNDARIES="1",
+        HISPARSE_TAIL_SLAB_PAGES="4",
+        HISPARSE_ASYNC_SEAL_DEPTH="4",
+        HISPARSE_SEAL_BATCH="4",
+    )
+    def test_tail_batch_handles_new_append_and_complete_rows(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.testing import fixture_store
+
+        tx = PageTransfer(fixture_store(4096), profile=True)
+        source = self.layer(tx)
+        kv = torch.arange(192, dtype=torch.uint8).reshape(3, 4, 16)[::2]
+        source.mirror(kv, [(0, 4, 1), (4, 8, 1)])
+        first = source.pages[1].owner
+        second = source.pages[2].owner
+        self.assertIsNot(first, second)
+        self.assertEqual(tx.tail_pool.used, 128)
+        for row in range(1, 4):
+            source.mirror(kv, [(4 + row, 8 + row, 1), (row, 4 + row, 1)])
+        source.guard.poll_seals(drain=True)
+        self.assertIs(source.pages[1].owner, first)
+        self.assertIs(source.pages[2].owner, second)
+        out = torch.empty_like(kv)
+        source.gather(out, [(i + 4, i) for i in range(8)])
+        self.assertTrue(torch.equal(kv, out))
+        stats = tx.stats()
+        self.assertEqual(stats["write_tail_new_pages"], 2)
+        self.assertEqual(stats["write_tail_full_pages"], 2)
+        self.assertEqual(stats["write_tail_slab_rows"], 8)
+        self.assertEqual(stats["seal_groups"], 1)
+        self.assertEqual(stats["seal_confirmed"], 2)
+        self.assertEqual((tx.tail_pool.used, tx.store.window_used), (0, 0))
+
+    @patch.dict(
+        os.environ,
+        HISPARSE_PRIVATE_TAIL_BYTES="512",
+        HISPARSE_TAIL_BATCH="1",
+        HISPARSE_TAIL_BOUNDARIES="1",
+        HISPARSE_TAIL_SLAB_PAGES="4",
+        HISPARSE_ASYNC_SEAL_DEPTH="4",
+    )
+    def test_mixed_boundary_and_cow_failure_preserves_old_masks(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.testing import fixture_store
+
+        tx = PageTransfer(fixture_store(4096), profile=True)
+        source = self.layer(tx)
+        kv = torch.arange(192, dtype=torch.uint8).reshape(3, 4, 16)
+        for row in range(3):
+            source.mirror(kv, [(row, row + 4, 1), (row + 4, row + 8, 1)])
+        source.clone([(2, 3)])
+        old = source.pages[2]
+        runs = [(3, 7, 1), (7, 11, 1), (8, 16, 1)]
+
+        def fail(*args, **kwargs):
+            raise OSError("CoW")
+
+        with patch.object(PageTransfer, "write", fail), self.assertRaises(OSError):
+            source.mirror(kv, runs)
+        self.assertEqual([p.valid for p in source.pages.values()], [7, 7, 7])
+        self.assertNotIn(4, source.pages)
+        self.assertFalse(source.guard.writes.seals.jobs)
+        source.mirror(kv, runs)
+        source.guard.poll_seals(drain=True)
+        self.assertEqual(old.users, 1)
+        self.assertIs(old, source.pages[3])
+        self.assertEqual(old.valid, 7)
+        self.assertEqual(tx.stats()["seal_confirmed"], 1)
+        self.assertEqual(tx.tail_pool.used, 192)
+        source.release(3)
+        del old
+        self.assertEqual(tx.tail_pool.used, 64)
+        out = torch.zeros_like(kv)
+        source.gather(out, [(i + 4, i) for i in range(8)] + [(16, 8)])
+        self.assertTrue(torch.equal(kv.flatten()[:144], out.flatten()[:144]))
+
     def test_failed_group_leaves_reused_tail_owner_readable(self):
         from hisparse_onload import PageTransfer
         from hisparse_onload.testing import fixture_store

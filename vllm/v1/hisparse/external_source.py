@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import count, groupby
+from time import perf_counter_ns
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -204,7 +205,10 @@ class SourceLayer:
 
     def mirror(self, source, runs, stream=None):
         check_host_io(source)
+        counters = self.guard.exporter.counters
+        start = perf_counter_ns() if counters is not None else 0
         self.guard.poll_seals()
+        polled = perf_counter_ns() if counters is not None else 0
         changes: dict[int, dict[int, int] | range] = {}
         for src, dst, count_rows in runs:
             if (
@@ -232,8 +236,13 @@ class SourceLayer:
                 dst += step
                 count_rows -= step
         layout = self._tensor_layout(source)
+        ready = perf_counter_ns() if counters is not None else 0
         if changes:
             self._write(changes, self._raw(source), layout, stream)
+        if counters is not None:
+            counters["mirror_poll_ns"] += polled - start
+            counters["mirror_plan_ns"] += ready - polled
+            counters["mirror_apply_ns"] += perf_counter_ns() - ready
 
     def _extent_groups(self, changes):
         if self.extent_pages < 2 or len(changes) < 2:
@@ -277,6 +286,82 @@ class SourceLayer:
             page.ref, page.valid = ref, ref.mask
             self.install_page(block, page)
         return True
+
+    def _batch_boundaries(self, changes, raw, layout, stream, pending):
+        from contextlib import ExitStack
+
+        from hisparse_onload.private_tail import PrivateTail
+
+        pool = getattr(self.public, "tail_pool", None)
+        if (
+            len(changes) < 2
+            or self.page_rows < 2
+            or not getattr(pool, "batch_boundaries", False)
+            or not callable(self.public.write_tail_batch)
+            or self.public.rh2d_mode != "staged"
+        ):
+            return {}
+
+        candidates = []
+        for block, rows in changes.items():
+            if isinstance(rows, range) or len(rows) != 1:
+                continue
+            dst, src = next(iter(rows.items()))
+            base = self.pages.get(block)
+            if base is not None and (
+                base.users != 1
+                or base.binding is not None
+                or base.owner is None
+                or isinstance(base.owner, _ExtentOwner)
+                or not isinstance(base.ref, PrivateTail)
+                or base.valid & (1 << dst)
+            ):
+                continue
+            valid = (base.valid if base else 0) | (1 << dst)
+            if (
+                base is not None
+                and valid == self.full_mask
+                and not self.guard.writes.seals.accepts(base.ref)
+            ):
+                continue
+            candidates.append((block, base, valid, dst, src))
+        if len(candidates) < 2:
+            return {}
+
+        counters = self.guard.exporter.counters
+        updates = []
+        for block, base, valid, dst, src in candidates:
+            if base is None:
+                started = perf_counter_ns() if counters is not None else 0
+                owner = self.public.store.private_request()
+                try:
+                    writer = self.public.for_store(owner.store)
+                except BaseException:
+                    owner.close()
+                    raise
+                if counters is not None:
+                    counters["mirror_new_scopes"] += 1
+                    counters["mirror_new_scope_ns"] += perf_counter_ns() - started
+                updates.append((None, writer, 0, dst, src))
+            else:
+                owner, writer = None, base.transfer
+                updates.append((base.ref, writer, base.valid, dst, src))
+            op_id = None
+            if valid == self.full_mask:
+                op_id = f"{self.writer_id}-{next(self.sequence)}"
+            pending[block] = writer, valid, owner, op_id
+
+        refs = self.public.write_tail_batch(
+            self.public, raw, layout, self.layout, updates, stream, boundaries=True
+        )
+        if refs is None:
+            with ExitStack() as cleanup:
+                for block, *_ in candidates:
+                    owner = pending.pop(block)[2]
+                    if owner is not None:
+                        cleanup.callback(owner.close)
+            return {}
+        return dict(zip((item[0] for item in candidates), refs, strict=True))
 
     def _write(self, changes, raw, layout, stream):
         from hisparse_onload import DrainError
@@ -347,7 +432,7 @@ class SourceLayer:
 
         try:
             with self.guard:
-                refs = {}
+                refs = self._batch_boundaries(changes, raw, layout, stream, pending)
                 for group in self._extent_groups(changes):
                     owner = self.public.store.private_request()
                     try:
@@ -397,20 +482,26 @@ class SourceLayer:
             if owner is None:
                 page = self.pages[block]
                 page.ref, page.valid = refs[block], valid
-                self.install_page(block, page)
-                continue
-            if block in self.pages:
-                previous.append(self.pages[block])
-            page = Page(refs[block], writer, valid, owner=owner, users=1)
+            else:
+                if block in self.pages:
+                    previous.append(self.pages[block])
+                page = Page(refs[block], writer, valid, owner=owner, users=1)
             self.install_page(block, page)
             if seal_id is not None:
                 completed.append((page, seal_id))
         for page in previous:
             self._retire(page)
-        for page, op_id in completed:
-            self.guard.writes.seals.submit(
-                page.ref, op_id, lambda ref, page=page: self._finish_seal(page, ref)
-            )
+        if completed:
+            seals = self.guard.writes.seals
+            jobs = [
+                (page.ref, op_id, lambda ref, page=page: self._finish_seal(page, ref))
+                for page, op_id in completed
+            ]
+            if hasattr(seals, "submit_many"):
+                seals.submit_many(jobs)
+            else:
+                for job in jobs:
+                    seals.submit(*job)
         if previous:
             self.retry_releases()
 
