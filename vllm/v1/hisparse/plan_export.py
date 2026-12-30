@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from collections import Counter
 from dataclasses import dataclass
@@ -59,6 +60,11 @@ class HostPlanExporter:
         if mode not in ("auto", "compact", "packed", "uva") or max_bytes <= 0:
             raise ValueError("Invalid HiSparse plan export mode or size")
         self.device_fast_path = device_fast_path
+        self._pack_pairs = None
+        if os.getenv("HISPARSE_PACK_MISSES") == "1":
+            from hisparse_onload.cpu_plan import pack_misses
+
+            self._pack_pairs = pack_misses
         self.mode = mode
         self.max_bytes = max_bytes
         self._scratch = threading.local()
@@ -206,6 +212,20 @@ class HostPlanExporter:
             raise ValueError("Invalid HiSparse swap counts")
         if not width:
             return []
+        if (
+            self._pack_pairs is not None
+            and requests is None
+            and native_pairs
+            and array_min
+            and batch * width >= 128
+        ):
+            count = batch * width if shortest == width else int(valid.sum())
+            packed = self._pack_pairs(src, dst, valid, count)
+            if packed is not None:
+                if self.counters is not None:
+                    self.counters["native_miss_plans"] += 1
+                    self.counters["native_miss_pairs"] += len(packed)
+                return packed if len(packed) >= array_min else packed.tolist()
         if (
             requests is None
             and array_min

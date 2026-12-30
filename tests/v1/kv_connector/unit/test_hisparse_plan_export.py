@@ -138,3 +138,22 @@ def test_native_pairs_preserve_int64_source_offsets():
     rows = MissRows(torch.tensor([[2**34]]), torch.tensor([[1]]), torch.tensor([1]))
     packed = plan.decode(rows, array_min=1, native_pairs=True)
     assert packed.tolist() == [[2**34, 1]]
+
+
+def test_native_miss_pack_frozen_and_checked(monkeypatch):
+    pytest.importorskip("hisparse_onload.cpu_plan")
+    monkeypatch.setenv("HISPARSE_PACK_MISSES", "1")
+    slab = torch.zeros((5, 129), dtype=torch.int32)
+    rows = MissRows.bind(slab)
+    rows.source.copy_(torch.arange(320).reshape(5, 64))
+    rows.destination.copy_(rows.source + 1)
+    rows.destination[1, 7] = -1
+    rows.counts.copy_(torch.tensor([5, 64, 0, 61, 64]))
+    expected = HostPlanExporter("compact").decode(rows)
+    exporter = HostPlanExporter("packed")
+    result = exporter.decode(rows, array_min=1, native_pairs=True)
+    rows.counts[0] = 65
+    with pytest.raises(ValueError, match="swap counts"):
+        exporter.decode(rows, array_min=1, native_pairs=True)
+    slab.fill_(-1)
+    assert result.dtype == np.int32 and result.tolist() == expected
