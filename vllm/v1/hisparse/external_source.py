@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from itertools import count, groupby
 from time import perf_counter_ns
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 import numpy as np
@@ -205,7 +205,7 @@ class SourceLayer:
 
     def mirror(self, source, runs, stream=None):
         check_host_io(source)
-        counters = self.guard.exporter.counters
+        counters = getattr(self.guard.exporter, "counters", None)
         start = perf_counter_ns() if counters is not None else 0
         self.guard.poll_seals()
         polled = perf_counter_ns() if counters is not None else 0
@@ -328,7 +328,7 @@ class SourceLayer:
         if len(candidates) < 2:
             return {}
 
-        counters = self.guard.exporter.counters
+        counters = getattr(self.guard.exporter, "counters", None)
         updates = []
         for block, base, valid, dst, src in candidates:
             if base is None:
@@ -569,7 +569,7 @@ class SourceLayer:
         if page.owner is None:
             if page.transfer is not self.public:
                 raise ValueError("Cannot publish an adopted private reference")
-            return page.ref
+            return cast("ObjectRef", page.ref)
         with page.transfer.store.acquire_read(page.ref) as lease:
             data = bytes(lease.view)
         return self.public.store.put(op_id, data)
@@ -874,6 +874,9 @@ class PageSourcePool:
     def close(self):
         self.guard.check()
         self.guard.poll_seals(drain=True)
+        close_readers = getattr(self.transfer, "close_index_readers", None)
+        if close_readers is not None:
+            close_readers()
         cache = getattr(self.transfer, "host_cache", None)
         if cache is not None:
             cache.close()

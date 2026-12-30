@@ -25,6 +25,19 @@ from vllm.v1.hisparse.external_source import SourceLayer
 
 
 class TestExternalSource(unittest.TestCase):
+    def test_close_readers_before_releasing_session(self):
+        from vllm.v1.hisparse.external_source import PageSourcePool
+
+        events = []
+        store = SimpleNamespace(release_native_reads=lambda: events.append("release"))
+        transfer = SimpleNamespace(
+            profile=False,
+            store=store,
+            close_index_readers=lambda: events.append("readers"),
+        )
+        PageSourcePool(transfer, SimpleNamespace()).close()
+        self.assertEqual(events, ["readers", "release"])
+
     def setUp(self):
         config = os.environ.get("HISPARSE_DS_CONFIG")
         try:

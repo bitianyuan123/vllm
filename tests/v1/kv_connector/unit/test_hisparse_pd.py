@@ -13,7 +13,7 @@ from pathlib import Path
 from threading import get_ident
 from time import perf_counter_ns
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import numpy as np
@@ -56,6 +56,8 @@ def sdk():
 
 
 class Transport(NativeKVFixture):
+    native_read_rows: Mock
+
     def __init__(self):
         super().__init__()
         self.intervals = []
@@ -466,7 +468,9 @@ class IndexedTransfer(PageTransfer):
         self.table = RowTableFixture()
         return self.table
 
-    def try_native_rows(self, rows, targets, lookup, stream, *, layout, indexes=None):
+    def try_native_rows(
+        self, rows, targets, lookup, stream=None, *, layout, indexes=None
+    ):
         self.indexed.append(indexes is not None)
         if indexes is not None:
             assert indexes[0][0] is self.table
