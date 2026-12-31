@@ -161,6 +161,11 @@ class SourceLayer:
         self.writer_id = uuid4().hex
         self.sequence = count()
 
+    def _new_tail_owner(self):
+        store = self.public.store
+        create = getattr(store, "private_decode_request", None)
+        return create() if callable(create) else store.private_request()
+
     def _check_page(self, block):
         if not 0 < block < self.num_pages:
             raise IndexError(f"HiSparse source block {block} is out of range")
@@ -354,7 +359,7 @@ class SourceLayer:
         for block, base, valid, dst, src in candidates:
             if base is None:
                 started = perf_counter_ns() if counters is not None else 0
-                owner = self.public.store.private_request()
+                owner = self._new_tail_owner()
                 try:
                     writer = self.public.for_store(owner.store)
                 except BaseException:
@@ -425,7 +430,11 @@ class SourceLayer:
                 if append_only and valid != self.full_mask:
                     writer, owner = base.transfer, None
                 else:
-                    owner = self.public.store.private_request()
+                    owner = (
+                        self._new_tail_owner()
+                        if defer or valid != self.full_mask
+                        else self.public.store.private_request()
+                    )
                     try:
                         writer = self.public.for_store(owner.store)
                     except BaseException:

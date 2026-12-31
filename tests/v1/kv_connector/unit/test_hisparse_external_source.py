@@ -190,6 +190,39 @@ class TestExternalSource(unittest.TestCase):
 
     @patch.dict(
         os.environ,
+        HISPARSE_PRIVATE_DATA_RECEIPT="0",
+        HISPARSE_DECODE_DATA_RECEIPT="1",
+        HISPARSE_PRIVATE_TAIL_BYTES="512",
+        HISPARSE_TAIL_BATCH="1",
+        HISPARSE_TAIL_BOUNDARIES="1",
+        HISPARSE_ASYNC_SEAL_DEPTH="4",
+        HISPARSE_SEAL_BATCH="4",
+    )
+    def test_new_decode_scopes_do_not_change_history_receipts(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.testing import ConfirmedKVFixture, load_test_sdk
+
+        store = load_test_sdk().HiSparseStore(
+            ConfirmedKVFixture(), 4096, profile=True, integrity_mode="standard"
+        )
+        source = self.layer(PageTransfer(store))
+        kv = torch.arange(128, dtype=torch.uint8).reshape(2, 4, 16)
+        for row in range(4):
+            source.mirror(kv, [(row, 4 + row, 1), (4 + row, 8 + row, 1)])
+        source.guard.poll_seals(drain=True)
+        out = torch.empty_like(kv)
+        source.gather(out, [(i + 4, i) for i in range(8)])
+        self.assertTrue(torch.equal(out, kv))
+        stats = store.profile_snapshot()
+        if hasattr(store, "private_decode_request"):
+            self.assertEqual(stats["write_data_receipts"], 2)
+            self.assertFalse(stats.get("write_receipt_set_keys"))
+        else:
+            self.assertEqual(stats["write_receipt_set_keys"], 2)
+        self.assertFalse(store.window_used)
+
+    @patch.dict(
+        os.environ,
         HISPARSE_PRIVATE_TAIL_BYTES="512",
         HISPARSE_TAIL_BATCH="1",
         HISPARSE_TAIL_BOUNDARIES="1",
