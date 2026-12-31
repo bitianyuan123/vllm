@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from functools import cached_property
@@ -148,6 +149,7 @@ class SourceLayer:
         )
         self.num_pages = num_pages
         self.pages: dict[int, Page] = {}
+        self._batch_append = os.getenv("HISPARSE_INDEX_BATCH_APPEND") == "1"
         self._row_index = None
         self._sealing_slots: dict[int, set[int]] = {}
         if self.native_rows_min and getattr(transfer, "native_index", False) is True:
@@ -305,6 +307,33 @@ class SourceLayer:
             )
         if refs is None:
             return False
+        append = (
+            getattr(self._row_index, "append_local", None)
+            if self._batch_append and not completed
+            else None
+        )
+        if append is not None:
+            blocks = list(changes)
+            for block, ref in zip(blocks, refs, strict=True):
+                page = self.pages[block]
+                page.ref, page.valid = ref, ref.mask
+            try:
+                accepted = append(blocks, refs)
+            except Exception as exc:
+                self._clear_index()
+                logger.warning_once(
+                    "HiSparse row index append failed: %s", type(exc).__name__
+                )
+                return True
+            counters = getattr(self.guard.exporter, "counters", None)
+            if counters is not None:
+                counters["mirror_index_append_batches"] += int(accepted)
+                counters["mirror_index_append_pages"] += len(blocks) if accepted else 0
+                counters["mirror_index_append_declines"] += int(not accepted)
+            if not accepted:
+                for block in blocks:
+                    self.install_page(block, self.pages[block])
+            return True
         for block, ref in zip(changes, refs, strict=True):
             page = self.pages[block]
             page.ref, page.valid = ref, ref.mask

@@ -67,6 +67,58 @@ class TestExternalSource(unittest.TestCase):
         self.addCleanup(source.close)
         return source
 
+    @patch.dict(
+        os.environ,
+        HISPARSE_INDEX_BATCH_APPEND="1",
+        HISPARSE_PRIVATE_TAIL_BYTES="512",
+        HISPARSE_TAIL_BATCH="1",
+        HISPARSE_TAIL_BOUNDARIES="1",
+        HISPARSE_ASYNC_SEAL_DEPTH="4",
+    )
+    def test_append_index_is_optional_and_never_delays_seal_publication(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.row_batch import RowIndex
+        from hisparse_onload.testing import fixture_store
+
+        kv = torch.arange(128, dtype=torch.uint8).reshape(2, 4, 16)
+        for action in ("accept", "fallback", "error", "off"):
+            with self.subTest(action=action):
+                tx = PageTransfer(fixture_store(4096), profile=True)
+                tx.merge_tails = tx.scoped_reads = True
+                source = self.layer(tx)
+                source._batch_append = action != "off"
+                index = source._row_index = RowIndex.__new__(RowIndex)
+                index.sdk = Mock()
+                index.tails, index._lock, index._layout = {}, tx._lock, source.layout
+                index.sdk.append_local.return_value = action == "accept"
+                if action == "error":
+                    index.sdk.append_local.side_effect = RuntimeError(
+                        "index unavailable"
+                    )
+                for row in range(4):
+                    source.mirror(kv, [(4 + row, 8 + row, 1), (row, 4 + row, 1)])
+                    for block in (1, 2):
+                        page = source.pages[block]
+                        self.assertEqual(page.valid, (1 << (row + 1)) - 1)
+                        if row < 3 and source._row_index is not None:
+                            self.assertIs(index.tails[block], page.ref)
+                source.guard.poll_seals(drain=True)
+                count = dict(accept=2, fallback=2, error=1, off=0)
+                self.assertEqual(index.sdk.append_local.call_count, count[action])
+                if action == "error":
+                    self.assertIsNone(source._row_index)
+                    index.sdk.clear.assert_called_once()
+                else:
+                    self.assertIs(source._row_index, index)
+                    self.assertEqual(
+                        index.sdk.set_local.call_count, 4 if action == "accept" else 8
+                    )
+                    self.assertEqual(index.sdk.set.call_count, 2)
+                self.assertFalse(index.tails)
+                out = torch.empty_like(kv)
+                source.gather(out, [(i + 4, i) for i in range(8)])
+                torch.testing.assert_close(kv, out)
+
     def test_mirror_pipeline_preserves_shared_cow_and_failed_group(self):
         from hisparse_onload import PageTransfer
         from hisparse_onload.testing import fixture_store
