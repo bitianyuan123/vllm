@@ -266,6 +266,7 @@ class SourceLayer:
         if not callable(write_batch) or len(changes) < 2:
             return False
         updates = []
+        completed = []
         for block, rows in changes.items():
             page = self.pages.get(block)
             if (
@@ -276,15 +277,35 @@ class SourceLayer:
             ):
                 return False
             dst, src = next(iter(rows.items()))
+            if page.valid | (1 << dst) == self.full_mask:
+                if (
+                    not getattr(self.public.tail_pool, "batch_boundaries", False)
+                    or page.owner is None
+                    or page.binding is not None
+                    or isinstance(page.owner, _ExtentOwner)
+                    or not self.guard.writes.seals.accepts(page.ref)
+                ):
+                    return False
+                completed.append((page, f"{self.writer_id}-{next(self.sequence)}"))
             updates.append((page.ref, page.transfer, page.valid, dst, src))
         with self.guard:
-            refs = write_batch(self.public, raw, layout, self.layout, updates, stream)
+            refs = write_batch(
+                self.public,
+                raw,
+                layout,
+                self.layout,
+                updates,
+                stream,
+                boundaries=bool(completed),
+            )
         if refs is None:
             return False
         for block, ref in zip(changes, refs, strict=True):
             page = self.pages[block]
             page.ref, page.valid = ref, ref.mask
             self.install_page(block, page)
+        if completed:
+            self._submit_seals(completed)
         return True
 
     def _batch_boundaries(self, changes, raw, layout, stream, pending):
@@ -492,18 +513,21 @@ class SourceLayer:
         for page in previous:
             self._retire(page)
         if completed:
-            seals = self.guard.writes.seals
-            jobs = [
-                (page.ref, op_id, lambda ref, page=page: self._finish_seal(page, ref))
-                for page, op_id in completed
-            ]
-            if hasattr(seals, "submit_many"):
-                seals.submit_many(jobs)
-            else:
-                for job in jobs:
-                    seals.submit(*job)
+            self._submit_seals(completed)
         if previous:
             self.retry_releases()
+
+    def _submit_seals(self, completed):
+        seals = self.guard.writes.seals
+        jobs = [
+            (page.ref, op_id, lambda ref, page=page: self._finish_seal(page, ref))
+            for page, op_id in completed
+        ]
+        if hasattr(seals, "submit_many"):
+            seals.submit_many(jobs)
+        else:
+            for job in jobs:
+                seals.submit(*job)
 
     def retry_releases(self, *, drained=False):
         while self.retired:

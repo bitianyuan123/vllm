@@ -232,6 +232,37 @@ class TestExternalSource(unittest.TestCase):
         HISPARSE_TAIL_BOUNDARIES="1",
         HISPARSE_TAIL_SLAB_PAGES="4",
         HISPARSE_ASYNC_SEAL_DEPTH="4",
+        HISPARSE_SEAL_BATCH="4",
+    )
+    def test_mixed_last_rows_only_commit_complete_pages(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.testing import fixture_store
+
+        tx = PageTransfer(fixture_store(4096), profile=True)
+        source = self.layer(tx)
+        kv = torch.arange(128, dtype=torch.uint8).reshape(2, 4, 16)
+        for row in range(2):
+            source.mirror(kv, [(row, row + 4, 1), (4 + row, row + 8, 1)])
+        source.mirror(kv, [(2, 6, 1)])
+        source.mirror(kv, [(3, 7, 1), (6, 10, 1)])
+        source.guard.poll_seals(drain=True)
+        self.assertEqual(tx.stats()["seal_confirmed"], 1)
+        self.assertEqual([page.valid for page in source.pages.values()], [15, 7])
+        out = torch.empty_like(kv)
+        source.gather(out, [(i + 4, i) for i in range(7)])
+        torch.testing.assert_close(out.flatten()[:112], kv.flatten()[:112])
+        source.mirror(kv, [(7, 11, 1)])
+        source.guard.poll_seals(drain=True)
+        self.assertEqual(tx.stats()["seal_confirmed"], 2)
+        self.assertEqual((tx.tail_pool.used, tx.store.window_used), (0, 0))
+
+    @patch.dict(
+        os.environ,
+        HISPARSE_PRIVATE_TAIL_BYTES="512",
+        HISPARSE_TAIL_BATCH="1",
+        HISPARSE_TAIL_BOUNDARIES="1",
+        HISPARSE_TAIL_SLAB_PAGES="4",
+        HISPARSE_ASYNC_SEAL_DEPTH="4",
     )
     def test_mixed_boundary_and_cow_failure_preserves_old_masks(self):
         from hisparse_onload import PageTransfer
