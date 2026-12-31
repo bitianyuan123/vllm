@@ -189,6 +189,33 @@ def _put_index_extent(scratch, group, packed):
         raise
 
 
+def _put_index_groups(scratch, batch, packed, extent_pages):
+    size = len(batch[0][1])
+    limit = min(extent_pages, max(1, (64 << 20) // size))
+    cap = getattr(scratch.store, "extent_batch", 0)
+    pending = []
+    refs = []
+    for i in range(0, len(batch), limit):
+        group = batch[i : i + limit]
+        if len(group) == 1:
+            if pending:
+                refs.extend(scratch.put_extents(pending, size))
+                pending.clear()
+            refs.extend(scratch.put_batch(group))
+            continue
+        span = packed[i * size : (i + len(group)) * size]
+        if not cap:
+            refs.extend(_put_index_extent(scratch, group, span))
+            continue
+        pending.append((group[0][0], span))
+        if len(pending) == cap or (len(pending) + 1) * size * limit > 64 << 20:
+            refs.extend(scratch.put_extents(pending, size))
+            pending.clear()
+    if pending:
+        refs.extend(scratch.put_extents(pending, size))
+    return refs
+
+
 def publish(worker: PrefixWorker, plan: HandoffPlan):
     from hisparse_onload.private_tail import PrivateTail
 
@@ -268,17 +295,9 @@ def publish(worker: PrefixWorker, plan: HandoffPlan):
                         for (role, _), ref in zip(batch, refs, strict=True):
                             entries[role] = scratch.store, ref
                         continue
-                    size = len(batch[0][1])
-                    limit = max(1, min(extent_pages, (64 << 20) // size))
-                    for i in range(0, len(batch), limit):
-                        group = batch[i : i + limit]
-                        if len(group) == 1:
-                            refs = scratch.put_batch(group)
-                        else:
-                            span = packed[i * size : (i + len(group)) * size]
-                            refs = _put_index_extent(scratch, group, span)
-                        for (role, _), ref in zip(group, refs, strict=True):
-                            entries[role] = scratch.store, ref
+                    refs = _put_index_groups(scratch, batch, packed, extent_pages)
+                    for (role, _), ref in zip(batch, refs, strict=True):
+                        entries[role] = scratch.store, ref
         metadata = plan.metadata(worker)
         try:
             store.publish_request(plan.snapshot.ticket, entries, metadata)
