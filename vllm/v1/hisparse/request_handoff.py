@@ -483,10 +483,22 @@ def install(worker: PrefixWorker, plan: HandoffPlan):
         except Exception:
             worker.pd_quarantine.append((claim, binding))
             raise
-    for layer, block, page in pages:
-        page.users = 1
-        binding.readers += 1
-        layer.install_page(block, page)
+    index = getattr(pages[0][0], "_row_index", None) if pages else None
+    if getattr(index, "batch_history", False) is True:
+        for (layer, _), group in groupby(
+            pages, lambda item: (item[0], id(item[2].transfer))
+        ):
+            entries = []
+            for _, block, page in group:
+                page.users = 1
+                entries.append((block, page))
+            binding.readers += len(entries)
+            layer.install_history(entries)
+    else:
+        for layer, block, page in pages:
+            page.users = 1
+            binding.readers += 1
+            layer.install_page(block, page)
     try:
         binding.drop()
     except Exception:

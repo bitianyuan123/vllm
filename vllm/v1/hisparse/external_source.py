@@ -17,6 +17,7 @@ import numpy as np
 import torch
 
 from vllm.logger import init_logger
+from vllm.v1.hisparse.mirror_plan import MirrorRuns
 from vllm.v1.hisparse.plan_export import HostPlanExporter, MissRows, check_host_io
 from vllm.v1.hisparse.source_config import source_store_config as source_store_config
 
@@ -149,6 +150,7 @@ class SourceLayer:
         )
         self.num_pages = num_pages
         self.pages: dict[int, Page] = {}
+        self._mirror_plan = os.getenv("HISPARSE_MIRROR_PLAN") == "1"
         self._batch_append = os.getenv("HISPARSE_INDEX_BATCH_APPEND") == "1"
         self._row_index = None
         self._sealing_slots: dict[int, set[int]] = {}
@@ -183,6 +185,23 @@ class SourceLayer:
                     "HiSparse row index cleanup failed: %s", type(exc).__name__
                 )
 
+    def install_history(self, entries: list[tuple[int, Page]]) -> None:
+        """Install fresh P/D history after ACK. The source table remains authoritative."""
+        install = getattr(self._row_index, "install_history", None)
+        if install is not None and entries:
+            self.pages.update(entries)
+            try:
+                if install(entries[0][1].transfer, entries):
+                    return
+            except Exception as exc:
+                self._clear_index()
+                logger.warning_once(
+                    "HiSparse history index update failed: %s", type(exc).__name__
+                )
+                return
+        for block, page in entries:
+            self.install_page(block, page)
+
     def install_page(self, block: int, page: Page | None):
         """Publish the owning table before updating its optional read index."""
         if page is None:
@@ -216,6 +235,26 @@ class SourceLayer:
         start = perf_counter_ns() if counters is not None else 0
         self.guard.poll_seals()
         polled = perf_counter_ns() if counters is not None else 0
+        singles = None
+        if self._mirror_plan:
+            if not isinstance(runs, MirrorRuns):
+                runs = MirrorRuns(runs)
+            singles = runs.single_rows(
+                source.shape[0] * source.shape[1], self.num_pages, self.page_rows
+            )
+        changes = singles if singles is not None else self._mirror_changes(source, runs)
+        layout = self._tensor_layout(source)
+        ready = perf_counter_ns() if counters is not None else 0
+        if changes:
+            self._write(changes, self._raw(source), layout, stream, singles is not None)
+        if counters is not None:
+            if singles is not None:
+                counters["mirror_single_rows"] += len(singles)
+            counters["mirror_poll_ns"] += polled - start
+            counters["mirror_plan_ns"] += ready - polled
+            counters["mirror_apply_ns"] += perf_counter_ns() - ready
+
+    def _mirror_changes(self, source, runs):
         changes: dict[int, dict[int, int] | range] = {}
         for src, dst, count_rows in runs:
             if (
@@ -242,14 +281,7 @@ class SourceLayer:
                 src += step
                 dst += step
                 count_rows -= step
-        layout = self._tensor_layout(source)
-        ready = perf_counter_ns() if counters is not None else 0
-        if changes:
-            self._write(changes, self._raw(source), layout, stream)
-        if counters is not None:
-            counters["mirror_poll_ns"] += polled - start
-            counters["mirror_plan_ns"] += ready - polled
-            counters["mirror_apply_ns"] += perf_counter_ns() - ready
+        return changes
 
     def _extent_groups(self, changes):
         if self.extent_pages < 2 or len(changes) < 2:
@@ -268,7 +300,7 @@ class SourceLayer:
             for i in range(0, len(blocks) - 1, self.extent_pages):
                 yield blocks[i : i + self.extent_pages]
 
-    def _append_tails(self, changes, raw, layout, stream) -> bool:
+    def _append_tails(self, changes, raw, layout, stream, single=False) -> bool:
         write_batch = getattr(self.public, "write_tail_batch", None)
         if not callable(write_batch) or len(changes) < 2:
             return False
@@ -276,14 +308,14 @@ class SourceLayer:
         completed = []
         for block, rows in changes.items():
             page = self.pages.get(block)
-            if (
-                page is None
-                or page.users != 1
-                or len(rows) != 1
-                or isinstance(rows, range)
-            ):
+            if page is None or page.users != 1:
                 return False
-            dst, src = next(iter(rows.items()))
+            if single:
+                dst, src = rows
+            elif len(rows) == 1 and not isinstance(rows, range):
+                dst, src = next(iter(rows.items()))
+            else:
+                return False
             if page.valid | (1 << dst) == self.full_mask:
                 if (
                     not getattr(self.public.tail_pool, "batch_boundaries", False)
@@ -418,12 +450,14 @@ class SourceLayer:
             return {}
         return dict(zip((item[0] for item in candidates), refs, strict=True))
 
-    def _write(self, changes, raw, layout, stream):
+    def _write(self, changes, raw, layout, stream, single=False):
         from hisparse_onload import DrainError
         from hisparse_onload.private_tail import PrivateTail
 
-        if self._append_tails(changes, raw, layout, stream):
+        if self._append_tails(changes, raw, layout, stream, single):
             return
+        if single:
+            changes = {block: {dst: src} for block, (dst, src) in changes.items()}
 
         pending: dict[
             int,

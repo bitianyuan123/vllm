@@ -5,8 +5,9 @@
 from __future__ import annotations
 
 import functools
+import os
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
@@ -30,6 +31,7 @@ from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
 from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.binding import get_kv_sharing_readers
 from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
+from vllm.v1.hisparse.mirror_plan import MirrorRuns
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
     HiSparseHostPool,
@@ -238,6 +240,8 @@ class HiSparseConnectorWorker:
 
     prefix: PrefixWorker | None = None
     external_sources: tuple[HiSparseSource, ...] = ()
+    _mirror_groups: dict[int, MirrorRuns] | None = None
+    _mirror_plan = False
     _in_step = False
     kv_sharing_handles: tuple[HiSparseCacheHandle, ...] = ()
 
@@ -246,6 +250,7 @@ class HiSparseConnectorWorker:
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self._initialized = False
+        self._mirror_plan = os.getenv("HISPARSE_MIRROR_PLAN") == "1"
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         forward_context = self.vllm_config.compilation_config.static_forward_context
@@ -744,6 +749,15 @@ class HiSparseConnectorWorker:
 
     def _set_row_mirrors(self, mirrors: tuple[HiSparseRowMirror, ...]) -> None:
         self._row_mirrors = mirrors
+        self._mirror_groups = None
+        if self.external_sources and self._mirror_plan:
+            if mirrors and any(
+                len(m.source_starts) != len(mirrors[0].source_starts) for m in mirrors
+            ):
+                raise RuntimeError("HiSparse DMA source mappings must be rectangular.")
+            self._row_mirror_num_rows = sum(m.num_rows for m in mirrors)
+            self._mirror_groups = {}
+            return
         self._row_mirror_destination_starts = np.fromiter(
             (mirror.destination_start for mirror in mirrors),
             dtype=np.int64,
@@ -780,13 +794,19 @@ class HiSparseConnectorWorker:
                 stream.wait_event(ready_event)
             for index in layer_indices:
                 group = self.cache_handles[index].runtime.device_group_index
-                self.external_sources[index].mirror(
-                    self.device_caches[index],
-                    (
+                cached = self._mirror_groups
+                runs: Iterable[tuple[int, int, int]]
+                if cached is not None and group in cached:
+                    runs = cached[group]
+                else:
+                    runs = (
                         (m.source_starts[group], m.destination_start, m.num_rows)
                         for m in mirrors
-                    ),
-                    stream,
+                    )
+                    if cached is not None:
+                        runs = cached[group] = MirrorRuns(runs)
+                self.external_sources[index].mirror(
+                    self.device_caches[index], runs, stream
                 )
             return
         num_layers = len(layer_indices)

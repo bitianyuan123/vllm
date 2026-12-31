@@ -25,6 +25,122 @@ from vllm.v1.hisparse.external_source import SourceLayer
 
 
 class TestExternalSource(unittest.TestCase):
+    def test_batch_history_publish_and_recover_index(self):
+        from vllm.v1.hisparse.external_source import Page
+
+        for mode in ("success", "decline", "exception", "legacy"):
+            with self.subTest(mode=mode):
+                layer = self.layer()
+                owner = object()
+                binding = Mock()
+                entries = [
+                    (b, Page(object(), owner, m, binding=binding, users=1))
+                    for b, m in ((5, 15), (3, 1))
+                ]
+                derived = layer._row_index = Mock(spec=["set", "clear"])
+                if mode != "legacy":
+
+                    def install(tx, pairs):
+                        self.assertIs(tx, owner)
+                        self.assertEqual(dict(pairs), layer.pages)
+                        if mode == "exception":
+                            raise BufferError("partial optional index")
+                        return mode == "success"
+
+                    derived.install_history = install
+                layer.install_history(entries)
+                self.assertEqual(layer.pages, dict(entries))
+                if mode == "exception":
+                    self.assertIsNone(layer._row_index)
+                    derived.clear.assert_called_once()
+                else:
+                    self.assertIs(layer._row_index, derived)
+                self.assertEqual(derived.set.call_count, 2 if mode in ("legacy", "decline") else 0)
+                layer.close()
+                self.assertEqual(binding.drop.call_count, 2)
+
+    @patch.dict(
+        os.environ,
+        HISPARSE_MIRROR_PLAN="1",
+        HISPARSE_PRIVATE_TAIL_BYTES="512",
+        HISPARSE_TAIL_BATCH="1",
+    )
+    def test_layer_rechecks_reused_runs_and_handles_conflicts_before_writing(self):
+        from vllm.v1.hisparse.mirror_plan import MirrorRuns
+
+        layer = self.layer()
+        kv = torch.arange(128, dtype=torch.uint8).reshape(2, 4, 16)
+        second = [4, 8, 1]
+        runs = MirrorRuns(iter([(0, 4, 1), second]))
+        second[1] = 12
+        self.assertEqual(list(runs), [(0, 4, 1), (4, 8, 1)])
+        validated = runs.single_rows(8, 16, 4)
+        self.assertEqual(validated, {1: (0, 0), 2: (0, 4)})
+        self.assertIs(runs.single_rows(8, 16, 4), validated)
+        self.assertIsNone(runs.single_rows(8, 2, 4))
+        self.assertIsNone(runs.single_rows(8, 16, 8))
+        layer.mirror(kv, runs)
+        with self.assertRaises(IndexError):
+            layer.mirror(kv[:1], runs)
+        with self.assertRaises(IndexError):
+            layer.mirror(kv, iter([(1, 5, 1), (5, 0, 1)]))
+        with self.assertRaises(ValueError):
+            layer.mirror(kv, iter([(1, 5, 1), (5, 5, 1)]))
+        self.assertEqual([page.valid for page in layer.pages.values()], [1, 1])
+        layer.mirror(kv, iter([(1, 5, 1), (1, 5, 1), (5, 9, 1)]))
+        self.assertEqual([page.valid for page in layer.pages.values()], [3, 3])
+
+    @patch.dict(
+        os.environ,
+        HISPARSE_MIRROR_PLAN="1",
+        HISPARSE_PRIVATE_TAIL_BYTES="512",
+        HISPARSE_TAIL_BATCH="1",
+    )
+    def test_worker_reuses_only_step_local_group_addresses(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import (
+            HiSparseConnectorWorker,
+        )
+        from vllm.v1.hisparse.types import HiSparseRowMirror
+
+        w = HiSparseConnectorWorker.__new__(HiSparseConnectorWorker)
+        w.is_host_writer = w._mirror_plan = True
+        layers = w.external_sources = tuple(self.layer() for _ in range(3))
+        w.cache_handles = [
+            SimpleNamespace(runtime=SimpleNamespace(device_group_index=group))
+            for group in (0, 1, 0)
+        ]
+        kv = torch.arange(128, dtype=torch.uint8).reshape(2, 4, 16)
+        w.device_caches = [kv, kv, 255 - kv]
+        with patch("torch.cuda.current_stream", return_value=None):
+            for row in range(2):
+                w._set_row_mirrors(
+                    (
+                        HiSparseRowMirror((row, row + 4), 4 + row, 1),
+                        HiSparseRowMirror((row + 4, row), 8 + row, 1),
+                    )
+                )
+                self.assertEqual(w._mirror_groups, {})
+                w._enqueue_row_dma([0, 1])
+                first = w._mirror_groups[0]
+                w._enqueue_row_dma([2])
+                self.assertIs(w._mirror_groups[0], first)
+                self.assertIsNot(w._mirror_groups[1], first)
+                if not row:
+                    layers[2].clone([(1, 3)])
+        self.assertEqual(layers[2].pages[3].valid, 1)
+        for layer, expected in zip(layers, [kv, kv.flip(0), 255 - kv], strict=True):
+            output = torch.empty_like(kv)
+            layer.gather(output, [(r + 4, r) for r in (0, 1, 4, 5)])
+            self.assertTrue(torch.equal(output[:, :2], expected[:, :2]))
+        with self.assertRaises(RuntimeError):
+            w._set_row_mirrors(
+                (HiSparseRowMirror((0,), 4, 1), HiSparseRowMirror((4, 0), 8, 1))
+            )
+        w.external_sources = ()
+        w._set_row_mirrors((HiSparseRowMirror((4, 0), 8, 1),))
+        self.assertIsNone(w._mirror_groups)
+        self.assertEqual(w._row_mirror_source_starts.tolist(), [[4, 0]])
+
     def test_close_readers_before_releasing_session(self):
         from vllm.v1.hisparse.external_source import PageSourcePool
 
